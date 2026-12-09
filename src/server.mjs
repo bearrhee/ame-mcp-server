@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 
 export const PACKAGE_NAME = 'ame-mcp-server';
-export const PACKAGE_VERSION = '0.2.0';
+export const PACKAGE_VERSION = '0.2.1';
 export const DEFAULT_LIVE_BASE_URL = 'https://artificialmind.me/ame-api';
 export const DEFAULT_SANDBOX_BASE_URL = 'https://artificialmind.me/ame-demo';
 export const DEFAULT_DOMAIN = 'personal_agent';
@@ -17,18 +17,195 @@ const VALID_DOMAINS = [
   'custom',
 ];
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const SAFE_PATH_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function parseIpv4Octets(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return octets;
+}
+
+function isBlockedIpv4Octets([a, b]) {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
+function parseIpv6Words(bracketedHost) {
+  let addr = bracketedHost.slice(1, -1).toLowerCase();
+  if (!addr || addr.includes('%')) return null;
+
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(addr.slice(lastColon + 1));
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = addr.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseGroups = (part) => {
+    if (!part) return [];
+    const groups = part.split(':');
+    const out = [];
+    for (const g of groups) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(Number.parseInt(g, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseGroups(doubleColonParts[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseGroups(doubleColonParts[0]);
+  const right = parseGroups(doubleColonParts[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array(missing).fill(0), ...right];
+}
+
+function isBlockedIpv6(bracketedHost) {
+  const words = parseIpv6Words(bracketedHost);
+  if (!words) return true;
+
+  if (words.every((w) => w === 0)) return true; // :: unspecified
+
+  const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
+  if (isLoopback) return false;
+
+  if ((words[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((words[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((words[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+
+  const isV4Mapped =
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0xffff;
+  const isV4Compatible =
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0;
+  const isV4Translated =
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0xffff &&
+    words[5] === 0;
+  const isNat64 =
+    words[0] === 0x0064 &&
+    words[1] === 0xff9b &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0;
+
+  if (isV4Mapped || isV4Compatible || isV4Translated || isNat64) {
+    const octets = [
+      (words[6] >> 8) & 0xff,
+      words[6] & 0xff,
+      (words[7] >> 8) & 0xff,
+      words[7] & 0xff,
+    ];
+    if (isBlockedIpv4Octets(octets)) return true;
+  }
+
+  if (words[0] === 0x2002) {
+    const octets = [
+      (words[1] >> 8) & 0xff,
+      words[1] & 0xff,
+      (words[2] >> 8) & 0xff,
+      words[2] & 0xff,
+    ];
+    if (isBlockedIpv4Octets(octets)) return true;
+  }
+
+  return false;
+}
+
 /**
- * Strip trailing slashes and trailing /v1 so callers never construct /v1/v1/...
+ * Validate an AME base URL against SSRF/scheme/credential rules and strip trailing slashes / /v1.
  * @param {string} rawUrl
  * @returns {string}
  */
-export function normalizeBaseUrl(rawUrl) {
-  let url = String(rawUrl ?? '').trim();
-  url = url.replace(/\/+$/, '');
-  url = url.replace(/\/v1$/i, '');
-  url = url.replace(/\/+$/, '');
-  return url;
+export function validateAndNormalizeBaseUrl(rawUrl) {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) {
+    throw new Error('AME base URL must not be empty');
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid AME base URL: ${trimmed}`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('AME base URL must not embed username or password');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Unsupported AME base URL scheme: ${parsed.protocol}`);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const bareHost = host.endsWith('.') ? host.slice(0, -1) : host;
+  const isExplicitLoopback = LOOPBACK_HOSTS.has(host);
+
+  if (parsed.protocol === 'http:' && !isExplicitLoopback) {
+    throw new Error('http:// AME base URL is allowed only for explicit loopback hosts');
+  }
+
+  if (bareHost === 'metadata.google.internal' || bareHost.endsWith('.internal')) {
+    throw new Error(`Blocked internal AME base URL host: ${host}`);
+  }
+
+  if (bareHost.startsWith('[') && bareHost.endsWith(']')) {
+    if (isBlockedIpv6(bareHost)) {
+      throw new Error(`Blocked IPv6 AME base URL host: ${host}`);
+    }
+  } else {
+    const octets = parseIpv4Octets(bareHost);
+    if (octets && !isExplicitLoopback && isBlockedIpv4Octets(octets)) {
+      throw new Error(`Blocked private/reserved IPv4 AME base URL host: ${host}`);
+    }
+  }
+
+  let pathname = parsed.pathname.replace(/\/+$/, '');
+  pathname = pathname.replace(/\/v1$/i, '');
+  pathname = pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${pathname}`;
 }
+
+export const normalizeBaseUrl = validateAndNormalizeBaseUrl;
 
 /**
  * Generate a 40-char URL-safe hex visitor token for sandbox sessions.
@@ -445,6 +622,26 @@ function requireNonEmptyString(value, fieldName) {
   return value.trim();
 }
 
+function requireSafePathId(value, fieldName) {
+  if (
+    typeof value !== 'string' ||
+    value === '.' ||
+    value === '..' ||
+    value.includes('..') ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    !SAFE_PATH_ID_RE.test(value)
+  ) {
+    throw Object.assign(
+      new Error(
+        `${fieldName} must match /^[A-Za-z0-9._:-]{1,128}$/ and must not contain ".", "..", "/", or "\\"`
+      ),
+      { code: 'INVALID_ARGUMENTS' }
+    );
+  }
+  return value;
+}
+
 function makeJsonRpcResult(id, result) {
   return {
     jsonrpc: '2.0',
@@ -493,8 +690,10 @@ export function createAmeMcpServer(options = {}) {
 
   const explicitBaseUrl = String(options.baseUrl ?? env.AME_BASE_URL ?? '').trim();
   const defaultBase = requestedSandbox ? DEFAULT_SANDBOX_BASE_URL : DEFAULT_LIVE_BASE_URL;
-  const baseUrl = normalizeBaseUrl(explicitBaseUrl || defaultBase);
-  const isSandbox = requestedSandbox || baseUrl.includes('/ame-demo');
+  const baseUrl = validateAndNormalizeBaseUrl(explicitBaseUrl || defaultBase);
+  const basePathname = new URL(baseUrl).pathname;
+  const isSandbox =
+    requestedSandbox || basePathname === '/ame-demo' || basePathname.startsWith('/ame-demo/');
 
   const rawDomain = String(options.defaultDomain ?? env.AME_DEFAULT_DOMAIN ?? '').trim();
   const defaultDomain = VALID_DOMAINS.includes(rawDomain) ? rawDomain : DEFAULT_DOMAIN;
@@ -561,6 +760,7 @@ export function createAmeMcpServer(options = {}) {
     const init = {
       method,
       headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     };
 
@@ -663,15 +863,21 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_delete_mind': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           const res = await requestAme('DELETE', `/v1/minds/${encodeURIComponent(mindId)}`);
           return res.ok ? makeToolSuccess(res.data) : res.toolResult;
         }
 
         case 'ame_prepare_turn': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           if (typeof args.userInput !== 'string') {
             return makeToolError('INVALID_ARGUMENTS', 'userInput must be a string');
+          }
+          if (args.actionCandidate?.connectorId !== undefined) {
+            requireSafePathId(args.actionCandidate.connectorId, 'actionCandidate.connectorId');
+          }
+          if (args.connectorContext?.connectorId !== undefined) {
+            requireSafePathId(args.connectorContext.connectorId, 'connectorContext.connectorId');
           }
           const body = {
             userInput: args.userInput,
@@ -692,10 +898,13 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_settle_turn': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           const turnTicketId = requireNonEmptyString(args.turnTicketId, 'turnTicketId');
           if (typeof args.rawReply !== 'string') {
             return makeToolError('INVALID_ARGUMENTS', 'rawReply must be a string');
+          }
+          if (args.connectorContext?.connectorId !== undefined) {
+            requireSafePathId(args.connectorContext.connectorId, 'connectorContext.connectorId');
           }
           const body = {
             turnTicketId,
@@ -717,8 +926,11 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_search_memories': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           const query = requireNonEmptyString(args.query, 'query');
+          if (args.connectorId !== undefined) {
+            requireSafePathId(args.connectorId, 'connectorId');
+          }
           const body = {
             query,
             ...pickDefined(args, [
@@ -738,8 +950,11 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_manage_memories': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           const action = requireNonEmptyString(args.action, 'action');
+          if (args.connectorId !== undefined) {
+            requireSafePathId(args.connectorId, 'connectorId');
+          }
           const basePath = `/v1/minds/${encodeURIComponent(mindId)}/memories`;
 
           if (action === 'list') {
@@ -775,7 +990,7 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_idle_tick': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           if (
             typeof args.elapsedHours !== 'number' ||
             !Number.isFinite(args.elapsedHours) ||
@@ -800,8 +1015,8 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_revoke_connector': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
-          const connectorId = requireNonEmptyString(args.connectorId, 'connectorId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
+          const connectorId = requireSafePathId(args.connectorId, 'connectorId');
           const body = pickDefined(args, ['reason', 'cascadeMemories']);
           const res = await requestAme(
             'POST',
@@ -812,7 +1027,7 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_check_egress': {
-          const mindId = requireNonEmptyString(args.mindId, 'mindId');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
           const targetChannel = requireNonEmptyString(args.targetChannel, 'targetChannel');
           const payloadText = requireNonEmptyString(args.payloadText, 'payloadText');
           const body = {

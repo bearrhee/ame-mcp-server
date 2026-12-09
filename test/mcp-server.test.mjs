@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   createAmeMcpServer,
   normalizeBaseUrl,
+  validateAndNormalizeBaseUrl,
   PACKAGE_VERSION,
   RESOURCES,
   TOOLS,
@@ -243,11 +244,14 @@ function parseToolPayload(rpcResponse) {
   return JSON.parse(rpcResponse.result.content[0].text);
 }
 
-test('normalizeBaseUrl strips trailing slashes and /v1 cleanly', () => {
-  assert.equal(normalizeBaseUrl('https://artificialmind.me/ame-api/v1/'), 'https://artificialmind.me/ame-api');
-  assert.equal(normalizeBaseUrl('https://artificialmind.me/ame-api/v1'), 'https://artificialmind.me/ame-api');
-  assert.equal(normalizeBaseUrl('https://artificialmind.me/ame-demo///'), 'https://artificialmind.me/ame-demo');
-  assert.equal(normalizeBaseUrl('http://127.0.0.1:8090/V1/'), 'http://127.0.0.1:8090');
+test('validateAndNormalizeBaseUrl strips trailing slashes and /v1 cleanly and allows explicit loopback', () => {
+  assert.equal(validateAndNormalizeBaseUrl('https://artificialmind.me/ame-api/v1/'), 'https://artificialmind.me/ame-api');
+  assert.equal(validateAndNormalizeBaseUrl('https://artificialmind.me/ame-api/v1'), 'https://artificialmind.me/ame-api');
+  assert.equal(validateAndNormalizeBaseUrl('https://artificialmind.me/ame-demo///'), 'https://artificialmind.me/ame-demo');
+  assert.equal(validateAndNormalizeBaseUrl('http://127.0.0.1:8090/V1/'), 'http://127.0.0.1:8090');
+  assert.equal(validateAndNormalizeBaseUrl('http://localhost:8090/v1/'), 'http://localhost:8090');
+  assert.equal(validateAndNormalizeBaseUrl('http://[::1]:8090/v1/'), 'http://[::1]:8090');
+  assert.equal(normalizeBaseUrl, validateAndNormalizeBaseUrl);
 });
 
 test('JSON-RPC lifecycle: initialize version negotiation, notifications/initialized, ping, parse error', async () => {
@@ -768,6 +772,201 @@ test('CLI flags (--version, --help) and stdio framing keep stdout clean even wit
     assert.equal(lines[1].id, 2);
     assert.equal(JSON.parse(lines[1].result.content[0].text).total, 1);
     assert.match(stderr, /\[ame-mcp-server\]/, 'Debug logs must go to stderr only');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('validateAndNormalizeBaseUrl blocks SSRF, private/reserved IPs, non-loopback http, credentials, and bad schemes', () => {
+  const blockedUrls = [
+    '',
+    'not-a-url',
+    'file:///etc/passwd',
+    'ftp://artificialmind.me/ame-api',
+    'javascript:alert(1)',
+    'http://artificialmind.me/ame-api',
+    'https://user:pass@artificialmind.me/ame-api',
+    'https://token@artificialmind.me/ame-api',
+    'http://169.254.169.254/latest/meta-data',
+    'https://169.254.169.254/latest/meta-data',
+    'https://metadata.google.internal/computeMetadata/v1',
+    'https://[fe80::1]/',
+    'https://10.0.0.1/',
+    'https://172.16.0.1/',
+    'https://172.31.255.254/',
+    'https://192.168.1.1/',
+    'https://100.64.0.1/',
+    'https://100.127.255.254/',
+    'https://[fc00::1]/',
+    'https://[fd12:3456::1]/',
+    'https://0.0.0.0/',
+    'https://0.10.0.1/',
+    'http://127.0.0.2:8080/',
+    'https://[::ffff:127.0.0.1]/',
+    'https://[::ffff:169.254.169.254]/',
+    'https://[::ffff:10.0.0.1]/',
+    'https://[::10.0.0.1]/',
+    'https://[::127.0.0.1]/',
+  ];
+
+  for (const badUrl of blockedUrls) {
+    assert.throws(
+      () => validateAndNormalizeBaseUrl(badUrl),
+      `Expected validateAndNormalizeBaseUrl to reject: ${badUrl}`
+    );
+    if (badUrl) {
+      assert.throws(
+        () => createAmeMcpServer({ baseUrl: badUrl, env: {} }),
+        `Expected createAmeMcpServer to reject: ${badUrl}`
+      );
+    }
+  }
+
+  // isSandbox must be derived from parsed pathname (/ame-demo segment/prefix), not substring
+  assert.equal(
+    createAmeMcpServer({ baseUrl: 'https://artificialmind.me/ame-demo/v1/', env: {} }).config.mode,
+    'sandbox'
+  );
+  assert.equal(
+    createAmeMcpServer({ baseUrl: 'http://127.0.0.1:8090/ame-demo', env: {} }).config.mode,
+    'sandbox'
+  );
+  assert.equal(
+    createAmeMcpServer({ baseUrl: 'https://artificialmind.me/ame-demo-fake', env: {} }).config.mode,
+    'live'
+  );
+  assert.equal(
+    createAmeMcpServer({ baseUrl: 'https://artificialmind.me/other/ame-demo', env: {} }).config.mode,
+    'live'
+  );
+});
+
+test('fetch enforces redirect: error so 3xx redirects cannot leak X-AME-API-Key or pivot hosts', async () => {
+  const targetRequests = [];
+  const targetServer = http.createServer((req, res) => {
+    targetRequests.push({ url: req.url, headers: { ...req.headers } });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ minds: [], total: 0 }));
+  });
+  await new Promise((resolvePromise) => targetServer.listen(0, '127.0.0.1', resolvePromise));
+  const targetAddr = targetServer.address();
+  const targetUrl = `http://127.0.0.1:${targetAddr.port}/v1/minds`;
+
+  const redirectServer = http.createServer((req, res) => {
+    res.writeHead(302, { Location: targetUrl });
+    res.end();
+  });
+  await new Promise((resolvePromise) => redirectServer.listen(0, '127.0.0.1', resolvePromise));
+  const redirectAddr = redirectServer.address();
+  const redirectBaseUrl = `http://127.0.0.1:${redirectAddr.port}`;
+
+  try {
+    let observedRedirectMode = null;
+    const mcp = createAmeMcpServer({
+      baseUrl: redirectBaseUrl,
+      apiKey: 'ame_secret_must_not_redirect',
+      env: {},
+      fetchImpl: (url, init) => {
+        observedRedirectMode = init.redirect;
+        return globalThis.fetch(url, init);
+      },
+    });
+
+    const res = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'ame_list_minds', arguments: {} },
+    });
+
+    assert.equal(observedRedirectMode, 'error');
+    assert.equal(res.result.isError, true);
+    const errPayload = parseToolPayload(res);
+    assert.equal(errPayload.error, 'AME_NETWORK_ERROR');
+    assert.equal(targetRequests.length, 0, 'Redirect target must never be contacted');
+  } finally {
+    await new Promise((done) => redirectServer.close(done));
+    await new Promise((done) => targetServer.close(done));
+  }
+});
+
+test('requireSafePathId rejects dot-dot, slashes, and invalid characters for mindId and connectorId across tool handlers', async () => {
+  const mock = await startMockAmeServer();
+  try {
+    const mcp = createAmeMcpServer({
+      baseUrl: mock.baseUrl,
+      apiKey: 'ame_test_key',
+      env: {},
+    });
+
+    const badIds = ['..', '.', 'foo..bar', '../minds', 'a/b', 'a\\b', '%2e%2e', 'a'.repeat(129)];
+
+    const assertInvalid = async (toolName, args) => {
+      const res = await mcp.handleMessage({
+        jsonrpc: '2.0',
+        id: 100,
+        method: 'tools/call',
+        params: { name: toolName, arguments: args },
+      });
+      assert.equal(res.result.isError, true, `${toolName} should reject ${JSON.stringify(args)}`);
+      const payload = parseToolPayload(res);
+      assert.equal(payload.error, 'INVALID_ARGUMENTS');
+    };
+
+    for (const badId of badIds) {
+      await assertInvalid('ame_delete_mind', { mindId: badId });
+      await assertInvalid('ame_prepare_turn', { mindId: badId, userInput: 'hi' });
+      await assertInvalid('ame_settle_turn', { mindId: badId, turnTicketId: 't1', rawReply: 'ok' });
+      await assertInvalid('ame_search_memories', { mindId: badId, query: 'tea' });
+      await assertInvalid('ame_manage_memories', { mindId: badId, action: 'list' });
+      await assertInvalid('ame_idle_tick', { mindId: badId, elapsedHours: 1 });
+      await assertInvalid('ame_revoke_connector', { mindId: badId, connectorId: 'github' });
+      await assertInvalid('ame_check_egress', {
+        mindId: badId,
+        targetChannel: 'slack',
+        payloadText: 'hello',
+      });
+    }
+
+    for (const badConnector of ['..', '.', 'foo..bar', 'a/b', 'a\\b']) {
+      await assertInvalid('ame_revoke_connector', {
+        mindId: 'mind_mock_1',
+        connectorId: badConnector,
+      });
+      await assertInvalid('ame_search_memories', {
+        mindId: 'mind_mock_1',
+        query: 'tea',
+        connectorId: badConnector,
+      });
+      await assertInvalid('ame_manage_memories', {
+        mindId: 'mind_mock_1',
+        action: 'list',
+        connectorId: badConnector,
+      });
+      await assertInvalid('ame_prepare_turn', {
+        mindId: 'mind_mock_1',
+        userInput: 'hi',
+        connectorContext: { connectorId: badConnector, scopeLevel: 'read' },
+      });
+      await assertInvalid('ame_prepare_turn', {
+        mindId: 'mind_mock_1',
+        userInput: 'hi',
+        actionCandidate: {
+          toolName: 'test',
+          riskLevel: 'low',
+          reversibility: 'reversible',
+          connectorId: badConnector,
+        },
+      });
+      await assertInvalid('ame_settle_turn', {
+        mindId: 'mind_mock_1',
+        turnTicketId: 't1',
+        rawReply: 'ok',
+        connectorContext: { connectorId: badConnector, scopeLevel: 'read' },
+      });
+    }
+
+    assert.equal(mock.requests.length, 0, 'Invalid path IDs must be rejected before fetch');
   } finally {
     await mock.close();
   }
