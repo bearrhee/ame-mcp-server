@@ -1,0 +1,48 @@
+{
+  "name": "ame-mcp-server",
+  "version": "0.2.0",
+  "mcpName": "io.github.bearrhee/ame-mcp-server",
+  "type": "module",
+  "license": "MIT",
+  "description": "Official MIT open-source MCP server for Artificial Mind Engine (AME) Mode B OpenAPI 3.1 (v1.3.0 / Kernel v4.8.0)",
+  "bin": {
+    "ame-mcp-server": "./bin/ame-mcp-server.mjs"
+  },
+  "main": "./src/server.mjs",
+  "exports": {
+    ".": "./src/server.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE",
+    "server.json",
+    "smithery.yaml",
+    "glama.json",
+    "Dockerfile"
+  ],
+  "scripts": {
+    "start": "node ./bin/ame-mcp-server.mjs",
+    "start:sandbox": "node ./bin/ame-mcp-server.mjs --sandbox",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "artificial-mind-engine",
+    "ame",
+    "memory",
+    "cognitive-os",
+    "agent-memory",
+    "openapi"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bearrhee/ame-mcp-server.git"
+  },
+  "homepage": "https://artificialmind.me",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

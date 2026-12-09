@@ -1,0 +1,51 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.bearrhee/ame-mcp-server",
+  "title": "Artificial Mind Engine (AME) MCP Server",
+  "description": "MIT open-source stateful cognitive OS & memory MCP server over AME Mode B OpenAPI 1.3.0 (Kernel v4.8.0).",
+  "version": "0.2.0",
+  "repository": {
+    "url": "https://github.com/bearrhee/ame-mcp-server",
+    "source": "github"
+  },
+  "websiteUrl": "https://artificialmind.me",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "ame-mcp-server",
+      "version": "0.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "AME_API_KEY",
+          "description": "API key for Artificial Mind Engine Mode B API (request access at https://artificialmind.me/#pricing or help@artificialmind.me). Omit when using --sandbox or AME_SANDBOX=1.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "AME_BASE_URL",
+          "description": "AME API base URL (defaults to https://artificialmind.me/ame-api/v1, or https://artificialmind.me/ame-demo with --sandbox).",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "https://artificialmind.me/ame-api/v1"
+        },
+        {
+          "name": "AME_SANDBOX",
+          "description": "Set to 1 to target the keyless contract simulator at https://artificialmind.me/ame-demo.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "0"
+        },
+        {
+          "name": "AME_DEFAULT_DOMAIN",
+          "description": "Default cognitive domain (personal_agent, companion_chat, game_npc, counseling_coach, custom).",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "personal_agent"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+# Smithery configuration file: https://smithery.ai/docs/config
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      ameApiKey:
+        type: string
+        description: "AME Mode B API Key (request evaluation key at https://artificialmind.me/#pricing or help@artificialmind.me). Leave empty when sandbox is true."
+      sandbox:
+        type: boolean
+        default: false
+        description: "Use the keyless contract simulator at https://artificialmind.me/ame-demo (not the sealed kernel)."
+      ameBaseUrl:
+        type: string
+        default: "https://artificialmind.me/ame-api/v1"
+        description: "Base URL for AME OpenAPI 1.3.0 / Kernel v4.8.0 endpoint"
+      ameDefaultDomain:
+        type: string
+        default: "personal_agent"
+        enum:
+          - personal_agent
+          - companion_chat
+          - game_npc
+          - counseling_coach
+          - custom
+        description: "Built-in cognitive domain profile"
+  commandFunction:
+    # A JS function that produces the CLI command based on the given config
+    |-
+    (config) => {
+      const args = ['-y', 'ame-mcp-server'];
+      if (config.sandbox) args.push('--sandbox');
+      const env = {
+        AME_BASE_URL: config.ameBaseUrl || (config.sandbox ? 'https://artificialmind.me/ame-demo' : 'https://artificialmind.me/ame-api/v1'),
+        AME_DEFAULT_DOMAIN: config.ameDefaultDomain || 'personal_agent'
+      };
+      if (config.ameApiKey) env.AME_API_KEY = config.ameApiKey;
+      if (config.sandbox) env.AME_SANDBOX = '1';
+      return {
+        command: 'npx',
+        args,
+        env
+      };
+    }
+  exampleConfig:
+    ameApiKey: "YOUR_AME_API_KEY"
+    sandbox: false
+    ameBaseUrl: "https://artificialmind.me/ame-api/v1"
+    ameDefaultDomain: "personal_agent"

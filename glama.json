@@ -1,0 +1,23 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "maintainers": [
+    "bearrhee"
+  ],
+  "name": "ame-mcp-server",
+  "description": "Zero-dependency MIT open-source MCP stdio server for Artificial Mind Engine (AME) Mode B OpenAPI 1.3.0 / Kernel v4.8.0: Mind lifecycle, 5-tier deployment presets, prefix-aligned turn preparation, turn settlement, hybrid memory search, offline idle ticks, D3 connector revocation, and D4 egress checks.",
+  "homepage": "https://artificialmind.me",
+  "repository": "https://github.com/bearrhee/ame-mcp-server",
+  "license": "MIT",
+  "categories": [
+    "Memory",
+    "Agent Infrastructure",
+    "AI Governance"
+  ],
+  "environmentVariables": [
+    "AME_API_KEY",
+    "AME_BASE_URL",
+    "AME_SANDBOX",
+    "AME_VISITOR_TOKEN",
+    "AME_DEFAULT_DOMAIN"
+  ]
+}
