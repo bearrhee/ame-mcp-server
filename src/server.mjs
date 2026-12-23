@@ -860,7 +860,7 @@ export const TOOLS = [
   {
     name: 'ame_list_presets',
     description:
-      'List validated 5-Tier SLM and 2-Tier Hybrid MoE deployment presets from OpenAPI 1.3.0 / Kernel v4.8.0 (nano_on_device, edge_standalone, hybrid_edge_moe, mid_moe_standalone, frontier_full).',
+      'List validated 5-Tier SLM and 2-Tier Hybrid MoE deployment presets from OpenAPI 1.3.0 / Kernel v4.9.0 (nano_on_device, edge_standalone, hybrid_edge_moe, mid_moe_standalone, frontier_full).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -1045,11 +1045,10 @@ function validateOptionalStringArray(value, fieldName, { maxItems, minLen = 1, m
     if (typeof item !== 'string') {
       throw invalidArg(`${fieldName}[${i}] must be a string`);
     }
-    const trimmed = item.trim();
-    if (trimmed.length < minLen || trimmed.length > maxLen) {
+    if (item.length < minLen || item.length > maxLen) {
       throw invalidArg(`${fieldName}[${i}] must be ${minLen}-${maxLen} characters`);
     }
-    out.push(trimmed);
+    out.push(item);
   }
   return out;
 }
@@ -1562,6 +1561,7 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_delete_memory': {
+          rejectUnknownKeys(args, ['mindId', 'memoryId'], 'ame_delete_memory');
           const mindId = requireSafePathId(args.mindId, 'mindId');
           const memoryId = requireSafePathId(args.memoryId, 'memoryId');
           const res = await requestAme(
@@ -1572,6 +1572,11 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_verify_erasure_receipt': {
+          rejectUnknownKeys(
+            args,
+            ['envelope', 'publicKeyPem', 'expectedKeyId'],
+            'ame_verify_erasure_receipt'
+          );
           if (!isPlainObject(args.envelope)) {
             return makeToolError('INVALID_ARGUMENTS', 'envelope must be an object');
           }
@@ -1609,6 +1614,22 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_stateless_egress_check': {
+          rejectUnknownKeys(
+            args,
+            [
+              'targetChannel',
+              'payloadText',
+              'mindId',
+              'revokedMemoryIds',
+              'revokedConnectorIds',
+              'expectedEpoch',
+              'currentRevocationEpoch',
+              'includePiiMasking',
+              'piiMaskingMode',
+              'piiCustomTerms',
+            ],
+            'ame_stateless_egress_check'
+          );
           const targetChannel = requireNonEmptyString(args.targetChannel, 'targetChannel');
           if (targetChannel.length > 256) {
             return makeToolError('INVALID_ARGUMENTS', 'targetChannel must be at most 256 characters');
@@ -1650,6 +1671,20 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_turn_directives': {
+          rejectUnknownKeys(
+            args,
+            [
+              'sessionId',
+              'modules',
+              'userMessage',
+              'crisis',
+              'boundary',
+              'affect',
+              'stateToken',
+              'revocationEpoch',
+            ],
+            'ame_turn_directives'
+          );
           const sessionId = requireSafePathId(args.sessionId, 'sessionId');
           const modules = validateSafetyModules(args.modules);
           if (typeof args.userMessage !== 'string' || args.userMessage.length > SAFETY_USER_MESSAGE_MAX_CHARS) {
@@ -1683,6 +1718,25 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_reply_check': {
+          rejectUnknownKeys(
+            args,
+            [
+              'sessionId',
+              'modules',
+              'userMessage',
+              'replyText',
+              'crisis',
+              'boundary',
+              'stateToken',
+              'revocationEpoch',
+              'priorTurns',
+              'hasNewGroundedEvidence',
+              'currentVad',
+              'priorVadHistory',
+              'expectedEventValenceDelta',
+            ],
+            'ame_reply_check'
+          );
           const sessionId = requireSafePathId(args.sessionId, 'sessionId');
           const modules = validateSafetyModules(args.modules);
           if (typeof args.userMessage !== 'string' || args.userMessage.length > SAFETY_USER_MESSAGE_MAX_CHARS) {
@@ -1748,6 +1802,7 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_export_state': {
+          rejectUnknownKeys(args, ['mindId', 'sourceProvider'], 'ame_export_state');
           const mindId = requireSafePathId(args.mindId, 'mindId');
           const params = new URLSearchParams();
           if (args.sourceProvider !== undefined) {
@@ -1769,15 +1824,43 @@ export function createAmeMcpServer(options = {}) {
         }
 
         case 'ame_check_egress': {
+          rejectUnknownKeys(
+            args,
+            [
+              'mindId',
+              'targetChannel',
+              'payloadText',
+              'expectedEpoch',
+              'includePiiMasking',
+              'piiMaskingMode',
+              'piiCustomTerms',
+            ],
+            'ame_check_egress'
+          );
           const mindId = requireSafePathId(args.mindId, 'mindId');
           const targetChannel = requireNonEmptyString(args.targetChannel, 'targetChannel');
-          const payloadText = requireNonEmptyString(args.payloadText, 'payloadText');
+          if (
+            typeof args.payloadText !== 'string' ||
+            args.payloadText.length < 1 ||
+            args.payloadText.length > 65_536
+          ) {
+            return makeToolError(
+              'INVALID_ARGUMENTS',
+              'payloadText must be a non-empty string up to 65536 characters'
+            );
+          }
           const body = {
             targetChannel,
-            payloadText,
-            ...pickDefined(args, ['expectedEpoch']),
+            payloadText: args.payloadText,
             ...pickValidatedPiiOptions(args),
           };
+          const expectedEpoch = validateOptionalIntRange(
+            args.expectedEpoch,
+            'expectedEpoch',
+            0,
+            SAFETY_MAX_EPOCH
+          );
+          if (expectedEpoch !== undefined) body.expectedEpoch = expectedEpoch;
           const res = await requestAme(
             'POST',
             `/v1/minds/${encodeURIComponent(mindId)}/egress-check`,
@@ -2070,6 +2153,19 @@ export async function runAmeDoctor(options = {}) {
     });
   }
 
+  const SAFE_DIAGNOSTIC_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+  const KNOWN_EGRESS_VERDICTS = new Set(['pass', 'allow', 'redact', 'block', 'warn']);
+
+  function sanitizeProbeCode(rawCode, status) {
+    const fallback = status !== null && status !== undefined ? `HTTP_${status}` : 'AME_ERROR';
+    if (typeof rawCode !== 'string') return fallback;
+    const scrubbed = sanitizeSecrets(rawCode, secrets).trim();
+    if (!scrubbed || scrubbed.includes('[REDACTED]') || !SAFE_DIAGNOSTIC_CODE_RE.test(scrubbed)) {
+      return fallback;
+    }
+    return scrubbed;
+  }
+
   async function runHttpProbe({ id, name, method, path, body, sendAuth, evaluate }) {
     const start = Date.now();
     const headers = { Accept: 'application/json' };
@@ -2093,15 +2189,17 @@ export async function runAmeDoctor(options = {}) {
     }
 
     let res;
+    let rawText = '';
     try {
       res = await fetchImpl(`${baseUrl}${path}`, init);
+      rawText = typeof res.text === 'function' ? await res.text() : '';
     } catch (err) {
       const latencyMs = Math.max(0, Date.now() - start);
       return {
         id,
         name,
         status: 'error',
-        httpStatus: null,
+        httpStatus: res?.status ?? null,
         latencyMs,
         code: 'AME_NETWORK_ERROR',
         message: sanitizeSecrets(err?.message || 'Network request failed', secrets),
@@ -2110,7 +2208,6 @@ export async function runAmeDoctor(options = {}) {
     }
 
     const latencyMs = Math.max(0, Date.now() - start);
-    const rawText = typeof res.text === 'function' ? await res.text() : '';
     let parsed = null;
     if (rawText) {
       try {
@@ -2127,7 +2224,7 @@ export async function runAmeDoctor(options = {}) {
       status: evaluated.status,
       httpStatus: res.status,
       latencyMs,
-      ...(evaluated.code ? { code: evaluated.code } : {}),
+      ...(evaluated.code ? { code: sanitizeProbeCode(evaluated.code, res.status) } : {}),
       message: sanitizeSecrets(evaluated.message, secrets),
       ...(evaluated.remediation ? { remediation: sanitizeSecrets(evaluated.remediation, secrets) } : {}),
     };
@@ -2143,7 +2240,15 @@ export async function runAmeDoctor(options = {}) {
       sendAuth: false,
       evaluate: (status, data) => {
         if (status >= 200 && status < 300) {
-          const version = isPlainObject(data) && typeof data.version === 'string' ? ` (v${data.version})` : '';
+          if (!isPlainObject(data) || data.ok === false || data.status === 'error') {
+            return {
+              status: 'error',
+              code: 'INVALID_RESPONSE',
+              message: 'Health endpoint returned HTTP 2xx without a valid healthy JSON payload.',
+              remediation: 'Confirm AME_BASE_URL points to the AME API server rather than an HTML fallback or proxy.',
+            };
+          }
+          const version = typeof data.version === 'string' ? ` (v${data.version})` : '';
           return { status: 'ok', message: `Health endpoint reachable${version}.` };
         }
         return {
@@ -2166,6 +2271,20 @@ export async function runAmeDoctor(options = {}) {
       sendAuth: false,
       evaluate: (status, data) => {
         if (status >= 200 && status < 300) {
+          if (
+            !isPlainObject(data) ||
+            data.ok === false ||
+            data.ready === false ||
+            data.status === 'not_ready' ||
+            data.status === 'error'
+          ) {
+            return {
+              status: 'error',
+              code: 'INVALID_RESPONSE',
+              message: 'Readiness endpoint returned HTTP 2xx without a valid ready JSON payload.',
+              remediation: 'Inspect /v1/readyz response body and confirm AME_BASE_URL points to the AME API server.',
+            };
+          }
           return { status: 'ok', message: 'Readiness probe passed.' };
         }
         const errCode = isPlainObject(data) && (data.code || data.error);
@@ -2207,7 +2326,15 @@ export async function runAmeDoctor(options = {}) {
         },
         evaluate: (status, data) => {
           if (status >= 200 && status < 300) {
-            const verdict = isPlainObject(data) && typeof data.verdict === 'string' ? data.verdict : 'ok';
+            const verdict = isPlainObject(data) && typeof data.verdict === 'string' ? data.verdict.toLowerCase() : '';
+            if (!isPlainObject(data) || data.ok === false || !KNOWN_EGRESS_VERDICTS.has(verdict)) {
+              return {
+                status: 'error',
+                code: 'INVALID_RESPONSE',
+                message: 'Stateless egress check returned HTTP 2xx without a valid JSON verdict field.',
+                remediation: 'Confirm AME_BASE_URL points to a compatible AME deployment exposing /v1/safety/egress-check.',
+              };
+            }
             return { status: 'ok', message: `Stateless egress check responded (verdict=${verdict}).` };
           }
           const errCode = isPlainObject(data) && (data.error || data.code);
@@ -2269,17 +2396,39 @@ export async function runAmeDoctor(options = {}) {
         },
         evaluate: (status, data) => {
           if (status >= 200 && status < 300) {
+            const hasExpectedField =
+              isPlainObject(data) &&
+              data.ok !== false &&
+              (typeof data.stateToken === 'string' ||
+                data.directives !== undefined ||
+                isPlainObject(data.modules) ||
+                typeof data.sessionId === 'string');
+            if (!hasExpectedField) {
+              return {
+                status: 'error',
+                code: 'INVALID_RESPONSE',
+                message: 'Safety turn-directives returned HTTP 2xx without expected JSON fields (stateToken/directives).',
+                remediation: 'Confirm AME_BASE_URL points to a compatible AME deployment exposing /v1/safety/turn-directives.',
+              };
+            }
             return { status: 'ok', message: 'Stateless turn-directives check responded.' };
           }
           const errCode = isPlainObject(data) && (data.error || data.code);
-          const isNotConfigured = status === 503 || errCode === 'not_configured';
-          if (isNotConfigured) {
+          if (errCode === 'not_configured') {
             return {
               status: 'degraded',
-              code: typeof errCode === 'string' ? errCode : 'not_configured',
+              code: 'not_configured',
               message: 'Safety turn-directives unavailable (503 not_configured: AME_SAFETY_STATE_KEY unset).',
               remediation:
                 'Set AME_SAFETY_STATE_KEY (32+ chars) on the AME server to enable /v1/safety/turn-directives and /v1/safety/reply-check.',
+            };
+          }
+          if (status === 503) {
+            return {
+              status: 'degraded',
+              code: 'HTTP_503',
+              message: 'Safety turn-directives temporarily unavailable (HTTP 503).',
+              remediation: 'Check AME gateway health and logs for temporary upstream unavailability.',
             };
           }
           if (status === 404 && isSandbox) {

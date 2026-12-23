@@ -59,16 +59,24 @@ function formatDoctorReport(report) {
   return `${lines.join('\n')}\n`;
 }
 
+function scrubEnvSecrets(text) {
+  let out = String(text ?? '');
+  for (const raw of [process.env.AME_API_KEY, process.env.AME_VISITOR_TOKEN]) {
+    const secret = String(raw ?? '').trim();
+    if (secret.length >= 4 && out.includes(secret)) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
 function parseArgs(argv) {
   const opts = {};
-  let startIndex = 0;
-  if (argv[0] === 'doctor') {
-    opts.command = 'doctor';
-    startIndex = 1;
-  }
-  for (let i = startIndex; i < argv.length; i += 1) {
+  for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '-h' || arg === '--help') {
+    if (arg === 'doctor' && !opts.command) {
+      opts.command = 'doctor';
+    } else if (arg === '-h' || arg === '--help') {
       opts.help = true;
     } else if (arg === '-v' || arg === '--version') {
       opts.version = true;
@@ -132,7 +140,7 @@ if (parsed.command === 'doctor') {
     }
     process.exit(report.exitCode);
   } catch (err) {
-    process.stderr.write(`Error: ${err.message}\n`);
+    process.stderr.write(`Error: ${scrubEnvSecrets(err?.message || err)}\n`);
     process.exit(1);
   }
 }

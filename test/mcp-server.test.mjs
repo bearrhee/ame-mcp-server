@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
@@ -1156,7 +1157,6 @@ test('v0.3.0 new tools pass exact HTTP method/path/body, enforce strict validati
       affect: { rage01: 0.2, pagMode: 'quiescent', hostileImpulse01: 0.1 },
       stateToken: null,
       revocationEpoch: 2,
-      extraUnknownKey: 'must-not-forward',
     });
     assert.equal(parseToolPayload(tdRes).stateToken, 'ams1.mock.token');
     const tdReq = mock.requests.at(-1);
@@ -1200,7 +1200,6 @@ test('v0.3.0 new tools pass exact HTTP method/path/body, enforce strict validati
       currentVad: { valence: 0.2, arousal: 0.1, dominance: 0.3, turnIndex: 1 },
       priorVadHistory: [{ valence: 0.1, arousal: 0.0, dominance: 0.2, turnIndex: 0 }],
       expectedEventValenceDelta: 0.1,
-      extraUnknownKey: 'must-not-forward',
     });
     assert.equal(parseToolPayload(rcRes).violated, false);
     const rcReq = mock.requests.at(-1);
@@ -1241,15 +1240,15 @@ test('v0.3.0 new tools pass exact HTTP method/path/body, enforce strict validati
     assert.equal(exportReq.search, '?sourceProvider=openai_memory');
     assert.equal(exportReq.headers['content-type'], undefined);
 
-    // 7. ame_check_egress PII option pass-through
+    // 7. ame_check_egress PII option pass-through (preserves whitespace in payloadText & piiCustomTerms)
     const egressPiiRes = await call('ame_check_egress', {
       mindId: 'mind_mock_1',
       targetChannel: 'slack',
-      payloadText: 'IBAN DE89370400440532013000',
+      payloadText: '  IBAN DE89370400440532013000  ',
       expectedEpoch: 2,
       includePiiMasking: true,
       piiMaskingMode: 'block',
-      piiCustomTerms: ['INTERNAL-TOKEN'],
+      piiCustomTerms: [' INTERNAL-TOKEN '],
     });
     assert.equal(parseToolPayload(egressPiiRes).verdict, 'pass');
     const egressPiiReq = mock.requests.at(-1);
@@ -1257,11 +1256,11 @@ test('v0.3.0 new tools pass exact HTTP method/path/body, enforce strict validati
     assert.equal(egressPiiReq.path, '/v1/minds/mind_mock_1/egress-check');
     assert.deepEqual(egressPiiReq.body, {
       targetChannel: 'slack',
-      payloadText: 'IBAN DE89370400440532013000',
+      payloadText: '  IBAN DE89370400440532013000  ',
       expectedEpoch: 2,
       includePiiMasking: true,
       piiMaskingMode: 'block',
-      piiCustomTerms: ['INTERNAL-TOKEN'],
+      piiCustomTerms: [' INTERNAL-TOKEN '],
     });
 
     // Validation failures must happen before fetch
@@ -1276,7 +1275,12 @@ test('v0.3.0 new tools pass exact HTTP method/path/body, enforce strict validati
       ['ame_stateless_egress_check', { targetChannel: 'email', payloadText: 'x', piiMaskingMode: 'invalid' }],
       ['ame_turn_directives', { sessionId: '../bad', modules: {}, userMessage: 'hi' }],
       ['ame_turn_directives', { sessionId: 's1', modules: { badFlag: true }, userMessage: 'hi' }],
+      ['ame_turn_directives', { sessionId: 's1', modules: {}, userMessage: 'hi', extraUnknownKey: 'reject-me' }],
+      ['ame_reply_check', { sessionId: 's1', modules: {}, userMessage: 'hi', replyText: 'yo', extraUnknownKey: 'reject-me' }],
       ['ame_reply_check', { sessionId: 's1', modules: {}, userMessage: 'hi', replyText: 'yo', currentVad: { valence: 2, arousal: 0, dominance: 0 } }],
+      ['ame_check_egress', { mindId: 'mind_mock_1', targetChannel: 'slack', payloadText: 'hi', piiMaskMode: 'block' }],
+      ['ame_check_egress', { mindId: 'mind_mock_1', targetChannel: 'slack', payloadText: 'hi', expectedEpoch: 'bad' }],
+      ['ame_stateless_egress_check', { targetChannel: 'email', payloadText: 'x', piiCustomTerms: ['a'] }],
     ];
     for (const [toolName, args] of badPathCases) {
       const res = await call(toolName, args);
@@ -1397,4 +1401,109 @@ test('runAmeDoctor returns AME_OK, AME_DEGRADED on 503 not_configured, AME_ERROR
   assert.equal(errReport.exitCode, 1);
   assert.ok(!JSON.stringify(errReport).includes(secretKey), 'Secrets in error messages must be redacted');
   assert.match(JSON.stringify(errReport), /\[REDACTED\]/);
+
+  // Case 4: HTTP 200 HTML fallback must fail as AME_ERROR (INVALID_RESPONSE)
+  const htmlReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 200,
+      text: async () => '<html><body>login</body></html>',
+    }),
+  });
+  assert.equal(htmlReport.status, 'AME_ERROR');
+  assert.equal(htmlReport.exitCode, 1);
+  for (const probe of htmlReport.probes.filter((p) => p.httpStatus === 200)) {
+    assert.equal(probe.status, 'error');
+    assert.equal(probe.code, 'INVALID_RESPONSE');
+  }
+
+  // Case 5: HTTP 200 {ok:false, status:"not_ready"} must fail as AME_ERROR
+  const falseOkReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 200,
+      text: async () => JSON.stringify({ ok: false, status: 'not_ready' }),
+    }),
+  });
+  assert.equal(falseOkReport.status, 'AME_ERROR');
+  assert.equal(falseOkReport.exitCode, 1);
+  assert.equal(falseOkReport.probes.find((p) => p.id === 'readyz').status, 'error');
+  assert.equal(falseOkReport.probes.find((p) => p.id === 'safety_egress_check').status, 'error');
+
+  // Case 6: Upstream error `code` echoing API key must never leak to JSON report
+  const leakedCodeReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 500,
+      text: async () => JSON.stringify({ error: `bad_${secretKey}`, code: `err_${secretKey}` }),
+    }),
+  });
+  assert.equal(leakedCodeReport.status, 'AME_ERROR');
+  assert.ok(!JSON.stringify(leakedCodeReport).includes(secretKey));
+  assert.equal(leakedCodeReport.probes.find((p) => p.id === 'readyz').code, 'HTTP_500');
+
+  // Case 7: res.text() throwing mid-body returns structured AME_NETWORK_ERROR
+  const midBodyReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 200,
+      text: async () => {
+        throw new Error(`socket hang up ${secretKey}`);
+      },
+    }),
+  });
+  assert.equal(midBodyReport.status, 'AME_ERROR');
+  assert.ok(!JSON.stringify(midBodyReport).includes(secretKey));
+  for (const probe of midBodyReport.probes.filter((p) => p.id !== 'auth')) {
+    assert.equal(probe.code, 'AME_NETWORK_ERROR');
+  }
+
+  // Case 8: Generic HTTP 503 on turn-directives must NOT claim AME_SAFETY_STATE_KEY unset
+  const generic503Report = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/v1/health')) return { status: 200, text: async () => '{"ok":true}' };
+      if (String(url).endsWith('/v1/readyz')) return { status: 200, text: async () => '{"ok":true,"status":"ready"}' };
+      if (String(url).endsWith('/v1/safety/egress-check')) return { status: 200, text: async () => '{"verdict":"pass"}' };
+      return { status: 503, text: async () => '<html>upstream down</html>' };
+    },
+  });
+  assert.equal(generic503Report.status, 'AME_DEGRADED');
+  const td503 = generic503Report.probes.find((p) => p.id === 'safety_turn_directives');
+  assert.equal(td503.code, 'HTTP_503');
+  assert.doesNotMatch(td503.message, /AME_SAFETY_STATE_KEY/);
+
+  // Case 9: CLI recognizes `doctor` after options (`--sandbox doctor --json`)
+  const cliAfterOpt = await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath,
+      [BIN_PATH, '--base-url', 'http://127.0.0.1:1', 'doctor', '--json'],
+      { env: { ...process.env, AME_API_KEY: secretKey }, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    child.on('error', rejectPromise);
+    child.on('close', (code) => resolvePromise({ code, stdout }));
+  });
+  assert.equal(cliAfterOpt.code, 1);
+  assert.equal(JSON.parse(cliAfterOpt.stdout).status, 'AME_ERROR');
+
+  // Case 10: server.json description obeys MCP Registry <= 100 char limit
+  const serverManifest = JSON.parse(
+    readFileSync(new URL('../server.json', import.meta.url), 'utf8')
+  );
+  assert.ok(
+    serverManifest.description.length <= 100,
+    `server.json description is ${serverManifest.description.length} chars (max 100)`
+  );
 });
