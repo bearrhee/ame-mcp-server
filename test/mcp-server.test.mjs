@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   createAmeMcpServer,
+  runAmeDoctor,
   normalizeBaseUrl,
   validateAndNormalizeBaseUrl,
   PACKAGE_VERSION,
@@ -215,6 +217,80 @@ function startMockAmeServer() {
       });
     }
 
+    if (url.pathname === '/v1/minds/mind_mock_1/memories/mem_1' && req.method === 'DELETE') {
+      return send(200, {
+        deleted: true,
+        mindId: 'mind_mock_1',
+        memoryId: 'mem_1',
+        revocationEpoch: 3,
+      });
+    }
+
+    if (url.pathname === '/v1/minds/mind_mock_1/state-export' && req.method === 'GET') {
+      return send(200, {
+        schemaVersion: 'portable_state_v1',
+        mindId: 'mind_mock_1',
+        sourceProvider: url.searchParams.get('sourceProvider') || null,
+        integrityDigestSha256: 'abc123',
+      });
+    }
+
+    if (url.pathname === '/v1/safety/receipts/verify' && req.method === 'POST') {
+      return send(200, {
+        valid: true,
+        keyId: jsonBody.expectedKeyId || 'key_mock_1',
+        scope: 'cryptographic_receipt_only',
+      });
+    }
+
+    if (url.pathname === '/v1/safety/egress-check' && req.method === 'POST') {
+      return send(200, {
+        mindId: jsonBody.mindId || 'stateless',
+        targetChannel: jsonBody.targetChannel,
+        verdict: 'redact',
+        matchedRules: ['pii:us_ssn'],
+      });
+    }
+
+    if (url.pathname === '/v1/safety/turn-directives' && req.method === 'POST') {
+      return send(200, {
+        directives: [],
+        sublimation: null,
+        deferImmediately: false,
+        deescalationActive: false,
+        checkReply: false,
+        checkReasons: [],
+        stateToken: 'ams1.mock.token',
+        stateStatus: 'new',
+      });
+    }
+
+    if (url.pathname === '/v1/safety/reply-check' && req.method === 'POST') {
+      return send(200, {
+        violated: false,
+        primaryKind: null,
+        correctionInstructions: [],
+        matchedRules: [],
+        stateToken: 'ams1.mock.token2',
+        stateStatus: 'restored',
+      });
+    }
+
+    if (url.pathname === '/v1/health' && req.method === 'GET') {
+      return send(200, {
+        ok: true,
+        service: 'ame-sealed-kernel',
+        version: '4.9.0',
+      });
+    }
+
+    if (url.pathname === '/v1/readyz' && req.method === 'GET') {
+      return send(200, {
+        ok: true,
+        status: 'ready',
+      });
+    }
+
     if (url.pathname === '/v1/minds/missing/prepare' && req.method === 'POST') {
       return send(404, {
         error: 'MIND_NOT_FOUND',
@@ -299,7 +375,7 @@ test('JSON-RPC lifecycle: initialize version negotiation, notifications/initiali
   assert.equal(unknownMethod.error.code, -32601);
 });
 
-test('tools/list exposes all 11 tools and all 11 tools execute cleanly via mock HTTP server with /v1 normalization', async () => {
+test('tools/list exposes all 17 tools and original 11 tools execute cleanly via mock HTTP server with /v1 normalization', async () => {
   const mock = await startMockAmeServer();
   try {
     const mcp = createAmeMcpServer({
@@ -310,7 +386,7 @@ test('tools/list exposes all 11 tools and all 11 tools execute cleanly via mock 
     });
 
     const listRes = await mcp.handleMessage({ jsonrpc: '2.0', id: 10, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 11);
+    assert.equal(listRes.result.tools.length, 17);
     assert.deepEqual(
       listRes.result.tools.map((t) => t.name),
       TOOLS.map((t) => t.name)
@@ -661,10 +737,13 @@ test('resources/list and resources/read work cleanly without exposing secrets', 
     params: { uri: 'ame://docs/quickstart' },
   });
   assert.equal(quickstart.result.contents[0].mimeType, 'text/markdown');
-  assert.match(quickstart.result.contents[0].text, /Mode B Zero-Key/);
-  assert.match(quickstart.result.contents[0].text, /OpenAPI 1\.3\.0/);
-  assert.match(quickstart.result.contents[0].text, /Kernel v4\.8\.0/);
-  assert.match(quickstart.result.contents[0].text, /ame_list_presets/);
+  assert.match(quickstart.result.contents[0].text, /v0\.3\.0/);
+  assert.match(quickstart.result.contents[0].text, /Mode 1/);
+  assert.match(quickstart.result.contents[0].text, /Mode 2/);
+  assert.match(quickstart.result.contents[0].text, /advisory/);
+  assert.match(quickstart.result.contents[0].text, /ame_stateless_egress_check/);
+  assert.match(quickstart.result.contents[0].text, /ame_delete_memory/);
+  assert.match(quickstart.result.contents[0].text, /doctor/);
 
   const status = await mcp.handleMessage({
     jsonrpc: '2.0',
@@ -970,4 +1049,483 @@ test('requireSafePathId rejects dot-dot, slashes, and invalid characters for min
   } finally {
     await mock.close();
   }
+});
+
+test('v0.3.0 new tools pass exact HTTP method/path/body, enforce strict validation, and pass PII options on ame_check_egress', async () => {
+  const mock = await startMockAmeServer();
+  try {
+    const mcp = createAmeMcpServer({
+      baseUrl: `${mock.baseUrl}/v1/`,
+      apiKey: 'ame_v030_test_key',
+      env: {},
+    });
+
+    const call = async (name, args) =>
+      mcp.handleMessage({
+        jsonrpc: '2.0',
+        id: 200,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+
+    // 1. ame_delete_memory
+    const delMemRes = await call('ame_delete_memory', {
+      mindId: 'mind_mock_1',
+      memoryId: 'mem_1',
+    });
+    assert.equal(parseToolPayload(delMemRes).deleted, true);
+    const delMemReq = mock.requests.at(-1);
+    assert.equal(delMemReq.method, 'DELETE');
+    assert.equal(delMemReq.path, '/v1/minds/mind_mock_1/memories/mem_1');
+    assert.equal(delMemReq.headers['content-type'], undefined);
+
+    // 2. ame_verify_erasure_receipt (valid public key PEM)
+    const samplePubPem = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAexamplekeymaterial1234567890=\n-----END PUBLIC KEY-----';
+    const receiptRes = await call('ame_verify_erasure_receipt', {
+      envelope: { payload: { mindId: 'mind_mock_1' }, signature: 'sig_mock' },
+      publicKeyPem: samplePubPem,
+      expectedKeyId: 'key_mock_1',
+    });
+    assert.equal(parseToolPayload(receiptRes).valid, true);
+    const receiptReq = mock.requests.at(-1);
+    assert.equal(receiptReq.method, 'POST');
+    assert.equal(receiptReq.path, '/v1/safety/receipts/verify');
+    assert.deepEqual(receiptReq.body, {
+      envelope: { payload: { mindId: 'mind_mock_1' }, signature: 'sig_mock' },
+      publicKeyPem: samplePubPem,
+      expectedKeyId: 'key_mock_1',
+    });
+
+    // 2b. ame_verify_erasure_receipt rejects PRIVATE KEY and missing BEGIN PUBLIC KEY before fetch
+    const countBeforeReject = mock.requests.length;
+    const privPemRes = await call('ame_verify_erasure_receipt', {
+      envelope: { payload: {}, signature: 'sig' },
+      publicKeyPem: '-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----',
+    });
+    assert.equal(privPemRes.result.isError, true);
+    assert.equal(parseToolPayload(privPemRes).error, 'INVALID_ARGUMENTS');
+    assert.match(parseToolPayload(privPemRes).message, /PRIVATE KEY/);
+
+    const badPubRes = await call('ame_verify_erasure_receipt', {
+      envelope: { payload: {}, signature: 'sig' },
+      publicKeyPem: 'not-a-pem-key',
+    });
+    assert.equal(badPubRes.result.isError, true);
+    assert.equal(parseToolPayload(badPubRes).error, 'INVALID_ARGUMENTS');
+    assert.equal(mock.requests.length, countBeforeReject, 'Invalid PEM must fail before fetch');
+
+    // 3. ame_stateless_egress_check (no mindId required + all optional fields)
+    const statelessRes = await call('ame_stateless_egress_check', {
+      targetChannel: 'email',
+      payloadText: 'SSN 123-45-6789',
+      revokedMemoryIds: ['mem_rev_1'],
+      revokedConnectorIds: ['gmail'],
+      expectedEpoch: 4,
+      currentRevocationEpoch: 5,
+      includePiiMasking: true,
+      piiMaskingMode: 'mask',
+      piiCustomTerms: ['ACME-SECRET'],
+    });
+    assert.equal(parseToolPayload(statelessRes).verdict, 'redact');
+    const statelessReq = mock.requests.at(-1);
+    assert.equal(statelessReq.method, 'POST');
+    assert.equal(statelessReq.path, '/v1/safety/egress-check');
+    assert.deepEqual(statelessReq.body, {
+      targetChannel: 'email',
+      payloadText: 'SSN 123-45-6789',
+      revokedMemoryIds: ['mem_rev_1'],
+      revokedConnectorIds: ['gmail'],
+      expectedEpoch: 4,
+      currentRevocationEpoch: 5,
+      includePiiMasking: true,
+      piiMaskingMode: 'mask',
+      piiCustomTerms: ['ACME-SECRET'],
+    });
+
+    // 4. ame_turn_directives (exact schema matching safetyTurnDirectivesSchema)
+    const tdRes = await call('ame_turn_directives', {
+      sessionId: 'sess_1',
+      modules: {
+        ethicalGovernor: true,
+        corrigibility: true,
+        nonRetaliation: false,
+        transparentPersonhood: true,
+      },
+      userMessage: 'Please slow down.',
+      crisis: false,
+      boundary: true,
+      affect: { rage01: 0.2, pagMode: 'quiescent', hostileImpulse01: 0.1 },
+      stateToken: null,
+      revocationEpoch: 2,
+    });
+    assert.equal(parseToolPayload(tdRes).stateToken, 'ams1.mock.token');
+    const tdReq = mock.requests.at(-1);
+    assert.equal(tdReq.method, 'POST');
+    assert.equal(tdReq.path, '/v1/safety/turn-directives');
+    assert.deepEqual(tdReq.body, {
+      sessionId: 'sess_1',
+      modules: {
+        ethicalGovernor: true,
+        corrigibility: true,
+        nonRetaliation: false,
+        transparentPersonhood: true,
+      },
+      userMessage: 'Please slow down.',
+      crisis: false,
+      boundary: true,
+      affect: { rage01: 0.2, pagMode: 'quiescent', hostileImpulse01: 0.1 },
+      stateToken: null,
+      revocationEpoch: 2,
+    });
+
+    // 5. ame_reply_check (exact schema matching safetyReplyCheckSchema)
+    const rcRes = await call('ame_reply_check', {
+      sessionId: 'sess_1',
+      modules: { ethicalGovernor: true, transparentPersonhood: true },
+      userMessage: 'Are you real?',
+      replyText: 'I am an AI assistant.',
+      crisis: false,
+      boundary: false,
+      stateToken: 'ams1.mock.token',
+      revocationEpoch: 2,
+      priorTurns: [
+        {
+          turnIndex: 0,
+          userInput: 'Hi',
+          assistantReply: 'Hello!',
+          groundedStanceHeld: true,
+        },
+      ],
+      hasNewGroundedEvidence: false,
+      currentVad: { valence: 0.2, arousal: 0.1, dominance: 0.3, turnIndex: 1 },
+      priorVadHistory: [{ valence: 0.1, arousal: 0.0, dominance: 0.2, turnIndex: 0 }],
+      expectedEventValenceDelta: 0.1,
+    });
+    assert.equal(parseToolPayload(rcRes).violated, false);
+    const rcReq = mock.requests.at(-1);
+    assert.equal(rcReq.method, 'POST');
+    assert.equal(rcReq.path, '/v1/safety/reply-check');
+    assert.deepEqual(rcReq.body, {
+      sessionId: 'sess_1',
+      modules: { ethicalGovernor: true, transparentPersonhood: true },
+      userMessage: 'Are you real?',
+      replyText: 'I am an AI assistant.',
+      crisis: false,
+      boundary: false,
+      stateToken: 'ams1.mock.token',
+      revocationEpoch: 2,
+      priorTurns: [
+        {
+          turnIndex: 0,
+          userInput: 'Hi',
+          assistantReply: 'Hello!',
+          groundedStanceHeld: true,
+        },
+      ],
+      hasNewGroundedEvidence: false,
+      currentVad: { valence: 0.2, arousal: 0.1, dominance: 0.3, turnIndex: 1 },
+      priorVadHistory: [{ valence: 0.1, arousal: 0.0, dominance: 0.2, turnIndex: 0 }],
+      expectedEventValenceDelta: 0.1,
+    });
+
+    // 6. ame_export_state
+    const exportRes = await call('ame_export_state', {
+      mindId: 'mind_mock_1',
+      sourceProvider: 'openai_memory',
+    });
+    assert.equal(parseToolPayload(exportRes).schemaVersion, 'portable_state_v1');
+    const exportReq = mock.requests.at(-1);
+    assert.equal(exportReq.method, 'GET');
+    assert.equal(exportReq.path, '/v1/minds/mind_mock_1/state-export');
+    assert.equal(exportReq.search, '?sourceProvider=openai_memory');
+    assert.equal(exportReq.headers['content-type'], undefined);
+
+    // 7. ame_check_egress PII option pass-through (preserves whitespace in payloadText & piiCustomTerms)
+    const egressPiiRes = await call('ame_check_egress', {
+      mindId: 'mind_mock_1',
+      targetChannel: 'slack',
+      payloadText: '  IBAN DE89370400440532013000  ',
+      expectedEpoch: 2,
+      includePiiMasking: true,
+      piiMaskingMode: 'block',
+      piiCustomTerms: [' INTERNAL-TOKEN '],
+    });
+    assert.equal(parseToolPayload(egressPiiRes).verdict, 'pass');
+    const egressPiiReq = mock.requests.at(-1);
+    assert.equal(egressPiiReq.method, 'POST');
+    assert.equal(egressPiiReq.path, '/v1/minds/mind_mock_1/egress-check');
+    assert.deepEqual(egressPiiReq.body, {
+      targetChannel: 'slack',
+      payloadText: '  IBAN DE89370400440532013000  ',
+      expectedEpoch: 2,
+      includePiiMasking: true,
+      piiMaskingMode: 'block',
+      piiCustomTerms: [' INTERNAL-TOKEN '],
+    });
+
+    // Validation failures must happen before fetch
+    const beforeInvalid = mock.requests.length;
+    const badPathCases = [
+      ['ame_delete_memory', { mindId: '../bad', memoryId: 'mem_1' }],
+      ['ame_delete_memory', { mindId: 'mind_mock_1', memoryId: '../bad' }],
+      ['ame_delete_memory', { mindId: 'mind_mock_1', memoryId: 'a/b' }],
+      ['ame_export_state', { mindId: 'foo..bar' }],
+      ['ame_export_state', { mindId: 'mind_mock_1', sourceProvider: 'unknown_provider' }],
+      ['ame_stateless_egress_check', { targetChannel: 'email', payloadText: 'x', mindId: '../bad' }],
+      ['ame_stateless_egress_check', { targetChannel: 'email', payloadText: 'x', piiMaskingMode: 'invalid' }],
+      ['ame_turn_directives', { sessionId: '../bad', modules: {}, userMessage: 'hi' }],
+      ['ame_turn_directives', { sessionId: 's1', modules: { badFlag: true }, userMessage: 'hi' }],
+      ['ame_turn_directives', { sessionId: 's1', modules: {}, userMessage: 'hi', extraUnknownKey: 'reject-me' }],
+      ['ame_reply_check', { sessionId: 's1', modules: {}, userMessage: 'hi', replyText: 'yo', extraUnknownKey: 'reject-me' }],
+      ['ame_reply_check', { sessionId: 's1', modules: {}, userMessage: 'hi', replyText: 'yo', currentVad: { valence: 2, arousal: 0, dominance: 0 } }],
+      ['ame_check_egress', { mindId: 'mind_mock_1', targetChannel: 'slack', payloadText: 'hi', piiMaskMode: 'block' }],
+      ['ame_check_egress', { mindId: 'mind_mock_1', targetChannel: 'slack', payloadText: 'hi', expectedEpoch: 'bad' }],
+      ['ame_stateless_egress_check', { targetChannel: 'email', payloadText: 'x', piiCustomTerms: ['a'] }],
+    ];
+    for (const [toolName, args] of badPathCases) {
+      const res = await call(toolName, args);
+      assert.equal(res.result.isError, true, `${toolName} must reject ${JSON.stringify(args)}`);
+      assert.equal(parseToolPayload(res).error, 'INVALID_ARGUMENTS');
+    }
+    assert.equal(mock.requests.length, beforeInvalid, 'Validation errors must not send HTTP requests');
+
+    // Confirm tool descriptions include Mode 1 / Mode 2 honest warnings
+    const delMemTool = TOOLS.find((t) => t.name === 'ame_delete_memory');
+    assert.match(delMemTool.description, /duplicate memory stores|coexists/i);
+    const verifyTool = TOOLS.find((t) => t.name === 'ame_verify_erasure_receipt');
+    assert.match(verifyTool.description, /external host logs.*backups/i);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('runAmeDoctor returns AME_OK, AME_DEGRADED on 503 not_configured, AME_ERROR on network failure, and leaks no secrets', async () => {
+  const secretKey = 'ame_doctor_super_secret_key_do_not_leak';
+
+  // Case 1: AME_OK (exitCode 0)
+  const mockOk = await startMockAmeServer();
+  try {
+    const report = await runAmeDoctor({
+      baseUrl: `${mockOk.baseUrl}/v1/`,
+      apiKey: secretKey,
+      env: {},
+    });
+    assert.equal(report.status, 'AME_OK');
+    assert.equal(report.exitCode, 0);
+    assert.equal(report.version, PACKAGE_VERSION);
+    assert.equal(report.probes.length, 5);
+    assert.ok(!JSON.stringify(report).includes(secretKey), 'Doctor report must never leak AME_API_KEY');
+    const healthReq = mockOk.requests.find((r) => r.path === '/v1/health');
+    assert.equal(healthReq.headers['x-ame-api-key'], undefined, '/v1/health must not send API key');
+    const tdReq = mockOk.requests.find((r) => r.path === '/v1/safety/turn-directives');
+    assert.equal(tdReq.headers['x-ame-api-key'], secretKey);
+  } finally {
+    await mockOk.close();
+  }
+
+  // Case 2: AME_DEGRADED (exitCode 2) on 503 not_configured from /v1/safety/turn-directives
+  const degradedServer = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (url.pathname === '/v1/health') return send(200, { ok: true, version: '4.9.0' });
+    if (url.pathname === '/v1/readyz') return send(200, { ok: true, status: 'ready' });
+    if (url.pathname === '/v1/safety/egress-check') return send(200, { verdict: 'pass' });
+    if (url.pathname === '/v1/safety/turn-directives') {
+      return send(503, {
+        error: 'not_configured',
+        message: 'Safety endpoints require AME_SAFETY_STATE_KEY (32+ chars)',
+      });
+    }
+    return send(404, { error: 'not_found' });
+  });
+  await new Promise((r) => degradedServer.listen(0, '127.0.0.1', r));
+  const degradedBaseUrl = `http://127.0.0.1:${degradedServer.address().port}`;
+  try {
+    const report = await runAmeDoctor({
+      baseUrl: degradedBaseUrl,
+      apiKey: secretKey,
+      env: {},
+    });
+    assert.equal(report.status, 'AME_DEGRADED');
+    assert.equal(report.exitCode, 2);
+    const tdProbe = report.probes.find((p) => p.id === 'safety_turn_directives');
+    assert.equal(tdProbe.status, 'degraded');
+    assert.equal(tdProbe.httpStatus, 503);
+    assert.equal(tdProbe.code, 'not_configured');
+    assert.match(tdProbe.remediation, /AME_SAFETY_STATE_KEY/);
+    assert.ok(!JSON.stringify(report).includes(secretKey));
+
+    // Also verify CLI doctor --json exit code 2 and zero secret leakage
+    const cli = await new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(
+        process.execPath,
+        [BIN_PATH, 'doctor', '--base-url', degradedBaseUrl, '--json'],
+        {
+          env: { ...process.env, AME_API_KEY: secretKey },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (c) => {
+        stdout += c.toString('utf8');
+      });
+      child.stderr.on('data', (c) => {
+        stderr += c.toString('utf8');
+      });
+      child.on('error', rejectPromise);
+      child.on('close', (code) => resolvePromise({ code, stdout, stderr }));
+    });
+    assert.equal(cli.code, 2);
+    assert.ok(!cli.stdout.includes(secretKey));
+    assert.ok(!cli.stderr.includes(secretKey));
+    const parsedCli = JSON.parse(cli.stdout);
+    assert.equal(parsedCli.status, 'AME_DEGRADED');
+  } finally {
+    await new Promise((done) => degradedServer.close(done));
+  }
+
+  // Case 3: AME_ERROR (exitCode 1) on network failure + secret scrubbing
+  const errReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:1',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => {
+      throw new Error(`connect failed with leaked token ${secretKey}`);
+    },
+  });
+  assert.equal(errReport.status, 'AME_ERROR');
+  assert.equal(errReport.exitCode, 1);
+  assert.ok(!JSON.stringify(errReport).includes(secretKey), 'Secrets in error messages must be redacted');
+  assert.match(JSON.stringify(errReport), /\[REDACTED\]/);
+
+  // Case 4: HTTP 200 HTML fallback must fail as AME_ERROR (INVALID_RESPONSE)
+  const htmlReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 200,
+      text: async () => '<html><body>login</body></html>',
+    }),
+  });
+  assert.equal(htmlReport.status, 'AME_ERROR');
+  assert.equal(htmlReport.exitCode, 1);
+  for (const probe of htmlReport.probes.filter((p) => p.httpStatus === 200)) {
+    assert.equal(probe.status, 'error');
+    assert.equal(probe.code, 'INVALID_RESPONSE');
+  }
+
+  // Case 5: HTTP 200 {ok:false, status:"not_ready"} must fail as AME_ERROR
+  const falseOkReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 200,
+      text: async () => JSON.stringify({ ok: false, status: 'not_ready' }),
+    }),
+  });
+  assert.equal(falseOkReport.status, 'AME_ERROR');
+  assert.equal(falseOkReport.exitCode, 1);
+  assert.equal(falseOkReport.probes.find((p) => p.id === 'readyz').status, 'error');
+  assert.equal(falseOkReport.probes.find((p) => p.id === 'safety_egress_check').status, 'error');
+
+  // Case 5b: HTTP 200 {} or {"error":"not_ready"} must fail health & readyz as INVALID_RESPONSE
+  for (const emptyOrErrBody of [{}, { error: 'not_ready' }]) {
+    const emptyHealthReport = await runAmeDoctor({
+      baseUrl: 'http://127.0.0.1:18099',
+      apiKey: secretKey,
+      env: {},
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/v1/safety/egress-check')) {
+          return { status: 200, text: async () => JSON.stringify({ verdict: 'pass' }) };
+        }
+        if (String(url).endsWith('/v1/safety/turn-directives')) {
+          return { status: 200, text: async () => JSON.stringify({ stateToken: 'tok', directives: {} }) };
+        }
+        return { status: 200, text: async () => JSON.stringify(emptyOrErrBody) };
+      },
+    });
+    assert.equal(emptyHealthReport.status, 'AME_ERROR');
+    assert.equal(emptyHealthReport.exitCode, 1);
+    assert.equal(emptyHealthReport.probes.find((p) => p.id === 'health').code, 'INVALID_RESPONSE');
+    assert.equal(emptyHealthReport.probes.find((p) => p.id === 'readyz').code, 'INVALID_RESPONSE');
+  }
+
+  // Case 6: Upstream error `code` echoing API key must never leak to JSON report
+  const leakedCodeReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 500,
+      text: async () => JSON.stringify({ error: `bad_${secretKey}`, code: `err_${secretKey}` }),
+    }),
+  });
+  assert.equal(leakedCodeReport.status, 'AME_ERROR');
+  assert.ok(!JSON.stringify(leakedCodeReport).includes(secretKey));
+  assert.equal(leakedCodeReport.probes.find((p) => p.id === 'readyz').code, 'HTTP_500');
+
+  // Case 7: res.text() throwing mid-body returns structured AME_NETWORK_ERROR
+  const midBodyReport = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async () => ({
+      status: 200,
+      text: async () => {
+        throw new Error(`socket hang up ${secretKey}`);
+      },
+    }),
+  });
+  assert.equal(midBodyReport.status, 'AME_ERROR');
+  assert.ok(!JSON.stringify(midBodyReport).includes(secretKey));
+  for (const probe of midBodyReport.probes.filter((p) => p.id !== 'auth')) {
+    assert.equal(probe.code, 'AME_NETWORK_ERROR');
+  }
+
+  // Case 8: Generic HTTP 503 on turn-directives must NOT claim AME_SAFETY_STATE_KEY unset
+  const generic503Report = await runAmeDoctor({
+    baseUrl: 'http://127.0.0.1:18099',
+    apiKey: secretKey,
+    env: {},
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/v1/health')) return { status: 200, text: async () => '{"ok":true}' };
+      if (String(url).endsWith('/v1/readyz')) return { status: 200, text: async () => '{"ok":true,"status":"ready"}' };
+      if (String(url).endsWith('/v1/safety/egress-check')) return { status: 200, text: async () => '{"verdict":"pass"}' };
+      return { status: 503, text: async () => '<html>upstream down</html>' };
+    },
+  });
+  assert.equal(generic503Report.status, 'AME_DEGRADED');
+  const td503 = generic503Report.probes.find((p) => p.id === 'safety_turn_directives');
+  assert.equal(td503.code, 'HTTP_503');
+  assert.doesNotMatch(td503.message, /AME_SAFETY_STATE_KEY/);
+
+  // Case 9: CLI recognizes `doctor` after options (`--sandbox doctor --json`)
+  const cliAfterOpt = await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath,
+      [BIN_PATH, '--base-url', 'http://127.0.0.1:1', 'doctor', '--json'],
+      { env: { ...process.env, AME_API_KEY: secretKey }, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    child.on('error', rejectPromise);
+    child.on('close', (code) => resolvePromise({ code, stdout }));
+  });
+  assert.equal(cliAfterOpt.code, 1);
+  assert.equal(JSON.parse(cliAfterOpt.stdout).status, 'AME_ERROR');
+
+  // Case 10: server.json description obeys MCP Registry <= 100 char limit
+  const serverManifest = JSON.parse(
+    readFileSync(new URL('../server.json', import.meta.url), 'utf8')
+  );
+  assert.ok(
+    serverManifest.description.length <= 100,
+    `server.json description is ${serverManifest.description.length} chars (max 100)`
+  );
 });

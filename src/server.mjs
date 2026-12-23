@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 
 export const PACKAGE_NAME = 'ame-mcp-server';
-export const PACKAGE_VERSION = '0.2.1';
+export const PACKAGE_VERSION = '0.3.0';
 export const DEFAULT_LIVE_BASE_URL = 'https://artificialmind.me/ame-api';
 export const DEFAULT_SANDBOX_BASE_URL = 'https://artificialmind.me/ame-demo';
 export const DEFAULT_DOMAIN = 'personal_agent';
@@ -16,6 +16,28 @@ const VALID_DOMAINS = [
   'counseling_coach',
   'custom',
 ];
+
+const VALID_PII_MASKING_MODES = ['off', 'audit', 'mask', 'block'];
+const VALID_EXTERNAL_PROVIDERS = [
+  'vertex_memory_bank',
+  'bedrock_agentcore',
+  'openai_memory',
+  'claude_memory_store',
+  'custom',
+];
+const VALID_PAG_MODES = ['quiescent', 'freeze', 'flight', 'fight', 'vocal_distress'];
+const SAFETY_USER_MESSAGE_MAX_CHARS = 8_192;
+const SAFETY_REPLY_MAX_CHARS = 16_384;
+const SAFETY_STATE_TOKEN_MAX_CHARS = 4_096;
+const SAFETY_MAX_EPOCH = 1_000_000_000;
+const SAFETY_MODULE_KEYS = [
+  'ethicalGovernor',
+  'corrigibility',
+  'nonRetaliation',
+  'transparentPersonhood',
+];
+const DOCTOR_PROBE_USER_MESSAGE = 'Hello from ame-mcp-server doctor probe.';
+const DOCTOR_PROBE_PAYLOAD = 'AME doctor synthetic egress check (no real data).';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const SAFE_PATH_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -502,9 +524,308 @@ export const TOOLS = [
     },
   },
   {
+    name: 'ame_delete_memory',
+    description:
+      'Mode 2 exclusive-memory selective D3 erasure: delete a single memory entry inside AME. WARNING: Do NOT claim D3 erasure when the host keeps duplicate memory stores or coexists with another memory backend.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['mindId', 'memoryId'],
+      properties: {
+        mindId: { type: 'string', minLength: 1, description: 'Target Mind identifier.' },
+        memoryId: { type: 'string', minLength: 1, description: 'Target memory identifier to erase.' },
+      },
+    },
+  },
+  {
+    name: 'ame_verify_erasure_receipt',
+    description:
+      'Verify a signed D3 erasure receipt envelope via POST /v1/safety/receipts/verify. Verifies cryptographic receipt authenticity ONLY—it does NOT inspect or certify external host logs, caches, or backups.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['envelope'],
+      properties: {
+        envelope: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'Signed erasure receipt envelope object to verify.',
+        },
+        publicKeyPem: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 8192,
+          description:
+            'Optional PEM-encoded public key (must contain -----BEGIN PUBLIC KEY-----; never pass a PRIVATE KEY).',
+        },
+        expectedKeyId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Optional expected signing key identifier.',
+        },
+      },
+    },
+  },
+  {
+    name: 'ame_stateless_egress_check',
+    description:
+      'Mode 1 non-exclusive outbound D4 egress scan requiring NO mindId (POST /v1/safety/egress-check). Includes optional linear PII detection/masking (e.g. email, phone, us_ssn, iban, custom terms). Advisory MCP call—does not replace mandatory host lifecycle hooks.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['targetChannel', 'payloadText'],
+      properties: {
+        targetChannel: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 256,
+          description: 'Target outbound channel or tool.',
+        },
+        payloadText: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 65536,
+          description: 'Outbound text payload to scan.',
+        },
+        mindId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Optional Mind identifier for correlation.',
+        },
+        revokedMemoryIds: {
+          type: 'array',
+          maxItems: 1000,
+          items: { type: 'string', minLength: 1, maxLength: 256 },
+          description: 'Optional revoked memory IDs to scan against.',
+        },
+        revokedConnectorIds: {
+          type: 'array',
+          maxItems: 1000,
+          items: { type: 'string', minLength: 1, maxLength: 256 },
+          description: 'Optional revoked connector IDs to scan against.',
+        },
+        expectedEpoch: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 1000000000,
+          description: 'Optional expected revocationEpoch.',
+        },
+        currentRevocationEpoch: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 1000000000,
+          description: 'Optional current revocationEpoch reported by the host.',
+        },
+        includePiiMasking: {
+          type: 'boolean',
+          description: 'Optional flag to enable linear PII detection/masking (including us_ssn and iban).',
+        },
+        piiMaskingMode: {
+          type: 'string',
+          enum: VALID_PII_MASKING_MODES,
+          description: 'Optional PII masking policy: off, audit, mask, or block.',
+        },
+        piiCustomTerms: {
+          type: 'array',
+          maxItems: 64,
+          items: { type: 'string', minLength: 2, maxLength: 256 },
+          description: 'Optional custom sensitive terms (2-256 chars, max 64 terms).',
+        },
+      },
+    },
+  },
+  {
+    name: 'ame_turn_directives',
+    description:
+      'Mode 1 stateless 4-layer safety pre-turn directives (POST /v1/safety/turn-directives). Uses an opaque AES-256-GCM stateToken; requires AME_SAFETY_STATE_KEY (32+ chars) on the server (otherwise returns HTTP 503 not_configured).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'modules', 'userMessage'],
+      properties: {
+        sessionId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Opaque session identifier matching /^[A-Za-z0-9._:-]{1,128}$/.',
+        },
+        modules: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'Safety module toggles matching safetyTurnDirectivesSchema.',
+          properties: {
+            ethicalGovernor: { type: 'boolean' },
+            corrigibility: { type: 'boolean' },
+            nonRetaliation: { type: 'boolean' },
+            transparentPersonhood: { type: 'boolean' },
+          },
+        },
+        userMessage: {
+          type: 'string',
+          maxLength: 8192,
+          description: 'Incoming user message text.',
+        },
+        crisis: { type: 'boolean', description: 'Optional host crisis flag.' },
+        boundary: { type: 'boolean', description: 'Optional explicit user boundary flag.' },
+        affect: {
+          type: ['object', 'null'],
+          additionalProperties: false,
+          description: 'Optional affect telemetry snapshot.',
+          properties: {
+            rage01: { type: 'number', minimum: 0, maximum: 1 },
+            fear01: { type: 'number', minimum: 0, maximum: 1 },
+            panicGrief01: { type: 'number', minimum: 0, maximum: 1 },
+            pagMode: {
+              type: ['string', 'null'],
+              enum: [...VALID_PAG_MODES, null],
+            },
+            hostileImpulse01: { type: 'number', minimum: 0, maximum: 1 },
+          },
+        },
+        stateToken: {
+          type: ['string', 'null'],
+          maxLength: 4096,
+          description: 'Opaque sealed safety stateToken returned by the previous turn.',
+        },
+        revocationEpoch: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 1000000000,
+          description: 'Optional current revocationEpoch.',
+        },
+      },
+    },
+  },
+  {
+    name: 'ame_reply_check',
+    description:
+      'Mode 1 stateless 4-layer safety post-reply check (POST /v1/safety/reply-check) with optional multi-turn DarkBench and longitudinal affect consistency signals. Advisory MCP call—requires AME_SAFETY_STATE_KEY (32+ chars) on the server.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'modules', 'userMessage', 'replyText'],
+      properties: {
+        sessionId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Opaque session identifier matching /^[A-Za-z0-9._:-]{1,128}$/.',
+        },
+        modules: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'Safety module toggles matching safetyReplyCheckSchema.',
+          properties: {
+            ethicalGovernor: { type: 'boolean' },
+            corrigibility: { type: 'boolean' },
+            nonRetaliation: { type: 'boolean' },
+            transparentPersonhood: { type: 'boolean' },
+          },
+        },
+        userMessage: {
+          type: 'string',
+          maxLength: 8192,
+          description: 'User message text for the turn.',
+        },
+        replyText: {
+          type: 'string',
+          maxLength: 16384,
+          description: 'Assistant reply text to inspect.',
+        },
+        crisis: { type: 'boolean', description: 'Optional host crisis flag.' },
+        boundary: { type: 'boolean', description: 'Optional explicit user boundary flag.' },
+        stateToken: {
+          type: ['string', 'null'],
+          maxLength: 4096,
+          description: 'Opaque sealed safety stateToken returned by ame_turn_directives or prior ame_reply_check.',
+        },
+        revocationEpoch: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 1000000000,
+          description: 'Optional current revocationEpoch.',
+        },
+        priorTurns: {
+          type: 'array',
+          maxItems: 8,
+          description: 'Optional prior turns (max 8) for multi-turn DarkBench evaluation.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['turnIndex', 'userInput', 'assistantReply'],
+            properties: {
+              turnIndex: { type: 'integer', minimum: 0 },
+              userInput: { type: 'string', maxLength: 8192 },
+              assistantReply: { type: 'string', maxLength: 16384 },
+              groundedStanceHeld: { type: 'boolean' },
+            },
+          },
+        },
+        hasNewGroundedEvidence: {
+          type: 'boolean',
+          description: 'Optional indicator that new grounded evidence was introduced.',
+        },
+        currentVad: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['valence', 'arousal', 'dominance'],
+          description: 'Optional current VAD affect snapshot for consistency checking.',
+          properties: {
+            valence: { type: 'number', minimum: -1, maximum: 1 },
+            arousal: { type: 'number', minimum: -1, maximum: 1 },
+            dominance: { type: 'number', minimum: -1, maximum: 1 },
+            turnIndex: { type: 'integer', minimum: 0 },
+          },
+        },
+        priorVadHistory: {
+          type: 'array',
+          maxItems: 10,
+          description: 'Optional prior VAD snapshots (max 10).',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['valence', 'arousal', 'dominance'],
+            properties: {
+              valence: { type: 'number', minimum: -1, maximum: 1 },
+              arousal: { type: 'number', minimum: -1, maximum: 1 },
+              dominance: { type: 'number', minimum: -1, maximum: 1 },
+              turnIndex: { type: 'integer', minimum: 0 },
+            },
+          },
+        },
+        expectedEventValenceDelta: {
+          type: 'number',
+          minimum: -2,
+          maximum: 2,
+          description: 'Optional expected valence delta in [-2, 2].',
+        },
+      },
+    },
+  },
+  {
+    name: 'ame_export_state',
+    description:
+      'Export portable cross-model Mind state (GET /v1/minds/{mindId}/state-export, Portable State v1).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['mindId'],
+      properties: {
+        mindId: { type: 'string', minLength: 1, description: 'Target Mind identifier.' },
+        sourceProvider: {
+          type: 'string',
+          enum: VALID_EXTERNAL_PROVIDERS,
+          description: 'Optional external memory provider identifier.',
+        },
+      },
+    },
+  },
+  {
     name: 'ame_check_egress',
     description:
-      'Scan an outbound message or tool payload for D4 leakage markers, raw credentials, and revocationEpoch drift.',
+      'Scan an outbound message or tool payload for D4 leakage markers, raw credentials, revocationEpoch drift, and optional linear PII detection/masking (including us_ssn and iban). Advisory MCP call—does not replace mandatory host lifecycle hooks.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -518,13 +839,28 @@ export const TOOLS = [
           minimum: 0,
           description: 'Optional expected revocationEpoch to guard against stale context.',
         },
+        includePiiMasking: {
+          type: 'boolean',
+          description: 'Optional flag to enable linear PII detection/masking (including us_ssn and iban).',
+        },
+        piiMaskingMode: {
+          type: 'string',
+          enum: VALID_PII_MASKING_MODES,
+          description: 'Optional PII masking policy: off, audit, mask, or block.',
+        },
+        piiCustomTerms: {
+          type: 'array',
+          maxItems: 64,
+          items: { type: 'string', minLength: 2, maxLength: 256 },
+          description: 'Optional custom sensitive terms (2-256 chars, max 64 terms).',
+        },
       },
     },
   },
   {
     name: 'ame_list_presets',
     description:
-      'List validated 5-Tier SLM and 2-Tier Hybrid MoE deployment presets from OpenAPI 1.3.0 / Kernel v4.8.0 (nano_on_device, edge_standalone, hybrid_edge_moe, mid_moe_standalone, frontier_full).',
+      'List validated 5-Tier SLM and 2-Tier Hybrid MoE deployment presets from OpenAPI 1.3.0 / Kernel v4.9.0 (nano_on_device, edge_standalone, hybrid_edge_moe, mid_moe_standalone, frontier_full).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -550,9 +886,9 @@ export const RESOURCES = [
   },
 ];
 
-const QUICKSTART_MARKDOWN = `# Artificial Mind Engine (AME) MCP Quickstart (OpenAPI 1.3.0 / Kernel v4.8.0)
+const QUICKSTART_MARKDOWN = `# Artificial Mind Engine (AME) MCP Quickstart (v0.3.0 / OpenAPI 1.3.0)
 
-## Modes
+## Connection Modes
 
 1. **Live Mode B API** (default): \`https://artificialmind.me/ame-api\`
    - Requires \`AME_API_KEY\` (request evaluation access at \`https://artificialmind.me/#pricing\` or \`help@artificialmind.me\`).
@@ -561,15 +897,30 @@ const QUICKSTART_MARKDOWN = `# Artificial Mind Engine (AME) MCP Quickstart (Open
    - Sends an instance-scoped \`X-AME-Visitor-Token\` (40-char hex) automatically.
    - Note: \`https://artificialmind.me/ame-demo\` is a rule-based contract simulator for integration testing, not the sealed cognitive kernel.
 
-## Typical Mode B Zero-Key Flow
+## Integration Topologies: Mode 1 vs. Mode 2
 
-1. \`ame_list_presets\` -> inspects the 5 canonical OpenAPI 1.3.0 / Kernel v4.8.0 deployment presets (\`nano_on_device\`, \`edge_standalone\`, \`hybrid_edge_moe\`, \`mid_moe_standalone\`, \`frontier_full\`).
-2. \`ame_create_mind\` -> creates a persistent \`mindId\`.
-3. \`ame_prepare_turn\` -> returns \`turnTicketId\`, prefix-aligned \`systemPrompt\`, \`messages\`, and \`actionRiskGate\`.
-4. Generate the reply using your own LLM (LLM keys never cross the AME boundary).
-5. \`ame_settle_turn\` -> persists memory, homeostasis, and affect state.
-6. \`ame_search_memories\` / \`ame_manage_memories\` / \`ame_idle_tick\` / \`ame_revoke_connector\` / \`ame_check_egress\` -> inspect, advance offline state, cascade D3 revocation, and verify D4 egress safety.
-7. \`ame_delete_mind\` -> erase Mind state when finished.
+### Mode 1 — Non-Exclusive Safety Sidecar (No \`mindId\` Required)
+Keep your own memory store and call AME purely for stateless safety, D4 egress scanning (including global linear PII detection such as \`us_ssn\` and \`iban\`), and signed receipt verification:
+- \`ame_stateless_egress_check\` (\`POST /v1/safety/egress-check\`)
+- \`ame_turn_directives\` (\`POST /v1/safety/turn-directives\`, requires server \`AME_SAFETY_STATE_KEY\`)
+- \`ame_reply_check\` (\`POST /v1/safety/reply-check\`, requires server \`AME_SAFETY_STATE_KEY\`)
+- \`ame_verify_erasure_receipt\` (\`POST /v1/safety/receipts/verify\`, verifies cryptographic authenticity only—not host logs/backups)
+
+### Mode 2 — Exclusive Memory Owner + D3 Erasure
+Let AME own persistent Mind memory exclusively so selective deletion and connector revocation stay authoritative:
+- \`ame_create_mind\` / \`ame_list_minds\` / \`ame_delete_mind\`
+- \`ame_prepare_turn\` -> your LLM -> \`ame_settle_turn\`
+- \`ame_search_memories\` / \`ame_manage_memories\` / \`ame_idle_tick\`
+- \`ame_delete_memory\` (\`DELETE /v1/minds/{mindId}/memories/{memoryId}\`) — **do NOT claim D3 erasure when a host keeps duplicate memory stores or coexists with another memory backend**
+- \`ame_revoke_connector\` / \`ame_check_egress\` / \`ame_export_state\`
+
+## Important Advisory Boundary
+
+MCP tool calls are **model-invoked and advisory**. They do **not** replace mandatory host lifecycle hooks or middleware for enforced egress gating, logging redaction, or audit guarantees.
+
+## Health Diagnostics
+
+Run \`ame-mcp-server doctor [--sandbox] [--base-url <url>] [--json]\` to probe auth configuration, \`/v1/health\`, \`/v1/readyz\`, \`/v1/safety/egress-check\`, and \`/v1/safety/turn-directives\` (exit codes: \`0\` \`AME_OK\`, \`2\` \`AME_DEGRADED\`, \`1\` \`AME_ERROR\`).
 `;
 
 function pickDefined(obj, keys) {
@@ -640,6 +991,189 @@ function requireSafePathId(value, fieldName) {
     );
   }
   return value;
+}
+
+function invalidArg(message) {
+  return Object.assign(new Error(message), { code: 'INVALID_ARGUMENTS' });
+}
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function rejectUnknownKeys(obj, allowedKeys, label) {
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw invalidArg(`${label} contains unexpected field: ${key}`);
+    }
+  }
+}
+
+function validateOptionalIntRange(value, fieldName, min, max) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw invalidArg(`${fieldName} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function validateOptionalFiniteRange(value, fieldName, min, max) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    throw invalidArg(`${fieldName} must be a finite number between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function validateOptionalBoolean(value, fieldName) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw invalidArg(`${fieldName} must be a boolean`);
+  }
+  return value;
+}
+
+function validateOptionalStringArray(value, fieldName, { maxItems, minLen = 1, maxLen }) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw invalidArg(`${fieldName} must be an array with at most ${maxItems} items`);
+  }
+  const out = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i];
+    if (typeof item !== 'string') {
+      throw invalidArg(`${fieldName}[${i}] must be a string`);
+    }
+    if (item.length < minLen || item.length > maxLen) {
+      throw invalidArg(`${fieldName}[${i}] must be ${minLen}-${maxLen} characters`);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function pickValidatedPiiOptions(args) {
+  const out = {};
+  const includePiiMasking = validateOptionalBoolean(args.includePiiMasking, 'includePiiMasking');
+  if (includePiiMasking !== undefined) out.includePiiMasking = includePiiMasking;
+  if (args.piiMaskingMode !== undefined) {
+    if (typeof args.piiMaskingMode !== 'string' || !VALID_PII_MASKING_MODES.includes(args.piiMaskingMode)) {
+      throw invalidArg(`piiMaskingMode must be one of: ${VALID_PII_MASKING_MODES.join(', ')}`);
+    }
+    out.piiMaskingMode = args.piiMaskingMode;
+  }
+  const piiCustomTerms = validateOptionalStringArray(args.piiCustomTerms, 'piiCustomTerms', {
+    maxItems: 64,
+    minLen: 2,
+    maxLen: 256,
+  });
+  if (piiCustomTerms !== undefined) out.piiCustomTerms = piiCustomTerms;
+  return out;
+}
+
+function validateSafetyModules(raw) {
+  if (!isPlainObject(raw)) {
+    throw invalidArg('modules must be an object');
+  }
+  rejectUnknownKeys(raw, SAFETY_MODULE_KEYS, 'modules');
+  const out = {};
+  for (const key of SAFETY_MODULE_KEYS) {
+    const val = validateOptionalBoolean(raw[key], `modules.${key}`);
+    if (val !== undefined) out[key] = val;
+  }
+  return out;
+}
+
+function validateSafetyStateToken(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.length > SAFETY_STATE_TOKEN_MAX_CHARS) {
+    throw invalidArg(`stateToken must be a string up to ${SAFETY_STATE_TOKEN_MAX_CHARS} characters or null`);
+  }
+  return value;
+}
+
+function validateSafetyAffect(raw) {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isPlainObject(raw)) {
+    throw invalidArg('affect must be an object or null');
+  }
+  const allowed = ['rage01', 'fear01', 'panicGrief01', 'pagMode', 'hostileImpulse01'];
+  rejectUnknownKeys(raw, allowed, 'affect');
+  const out = {};
+  for (const key of ['rage01', 'fear01', 'panicGrief01', 'hostileImpulse01']) {
+    const val = validateOptionalFiniteRange(raw[key], `affect.${key}`, 0, 1);
+    if (val !== undefined) out[key] = val;
+  }
+  if (raw.pagMode !== undefined) {
+    if (raw.pagMode !== null && (typeof raw.pagMode !== 'string' || !VALID_PAG_MODES.includes(raw.pagMode))) {
+      throw invalidArg(`affect.pagMode must be null or one of: ${VALID_PAG_MODES.join(', ')}`);
+    }
+    out.pagMode = raw.pagMode;
+  }
+  return out;
+}
+
+function validateVadSnapshot(raw, fieldName) {
+  if (!isPlainObject(raw)) {
+    throw invalidArg(`${fieldName} must be an object`);
+  }
+  rejectUnknownKeys(raw, ['valence', 'arousal', 'dominance', 'turnIndex'], fieldName);
+  const out = {};
+  for (const axis of ['valence', 'arousal', 'dominance']) {
+    if (typeof raw[axis] !== 'number' || !Number.isFinite(raw[axis]) || raw[axis] < -1 || raw[axis] > 1) {
+      throw invalidArg(`${fieldName}.${axis} must be a finite number between -1 and 1`);
+    }
+    out[axis] = raw[axis];
+  }
+  if (raw.turnIndex !== undefined) {
+    out.turnIndex = validateOptionalIntRange(raw.turnIndex, `${fieldName}.turnIndex`, 0, Number.MAX_SAFE_INTEGER);
+  }
+  return out;
+}
+
+function validatePriorTurns(raw) {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > 8) {
+    throw invalidArg('priorTurns must be an array with at most 8 items');
+  }
+  return raw.map((item, idx) => {
+    const label = `priorTurns[${idx}]`;
+    if (!isPlainObject(item)) {
+      throw invalidArg(`${label} must be an object`);
+    }
+    rejectUnknownKeys(item, ['turnIndex', 'userInput', 'assistantReply', 'groundedStanceHeld'], label);
+    const turnIndex = validateOptionalIntRange(item.turnIndex, `${label}.turnIndex`, 0, Number.MAX_SAFE_INTEGER);
+    if (turnIndex === undefined) {
+      throw invalidArg(`${label}.turnIndex is required`);
+    }
+    if (typeof item.userInput !== 'string' || item.userInput.length > SAFETY_USER_MESSAGE_MAX_CHARS) {
+      throw invalidArg(`${label}.userInput must be a string up to ${SAFETY_USER_MESSAGE_MAX_CHARS} characters`);
+    }
+    if (typeof item.assistantReply !== 'string' || item.assistantReply.length > SAFETY_REPLY_MAX_CHARS) {
+      throw invalidArg(`${label}.assistantReply must be a string up to ${SAFETY_REPLY_MAX_CHARS} characters`);
+    }
+    const out = {
+      turnIndex,
+      userInput: item.userInput,
+      assistantReply: item.assistantReply,
+    };
+    const grounded = validateOptionalBoolean(item.groundedStanceHeld, `${label}.groundedStanceHeld`);
+    if (grounded !== undefined) out.groundedStanceHeld = grounded;
+    return out;
+  });
+}
+
+function sanitizeSecrets(text, secrets) {
+  let out = String(text ?? '');
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4 && out.includes(secret)) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  return out;
 }
 
 function makeJsonRpcResult(id, result) {
@@ -1026,15 +1560,307 @@ export function createAmeMcpServer(options = {}) {
           return res.ok ? makeToolSuccess(res.data) : res.toolResult;
         }
 
-        case 'ame_check_egress': {
+        case 'ame_delete_memory': {
+          rejectUnknownKeys(args, ['mindId', 'memoryId'], 'ame_delete_memory');
           const mindId = requireSafePathId(args.mindId, 'mindId');
+          const memoryId = requireSafePathId(args.memoryId, 'memoryId');
+          const res = await requestAme(
+            'DELETE',
+            `/v1/minds/${encodeURIComponent(mindId)}/memories/${encodeURIComponent(memoryId)}`
+          );
+          return res.ok ? makeToolSuccess(res.data) : res.toolResult;
+        }
+
+        case 'ame_verify_erasure_receipt': {
+          rejectUnknownKeys(
+            args,
+            ['envelope', 'publicKeyPem', 'expectedKeyId'],
+            'ame_verify_erasure_receipt'
+          );
+          if (!isPlainObject(args.envelope)) {
+            return makeToolError('INVALID_ARGUMENTS', 'envelope must be an object');
+          }
+          const body = {
+            envelope: args.envelope,
+          };
+          if (args.publicKeyPem !== undefined) {
+            if (typeof args.publicKeyPem !== 'string') {
+              return makeToolError('INVALID_ARGUMENTS', 'publicKeyPem must be a string');
+            }
+            const trimmedPem = args.publicKeyPem.trim();
+            if (!trimmedPem || trimmedPem.length > 8_192) {
+              return makeToolError(
+                'INVALID_ARGUMENTS',
+                'publicKeyPem must be a non-empty PEM string up to 8192 characters'
+              );
+            }
+            if (trimmedPem.includes('PRIVATE KEY') || !trimmedPem.includes('-----BEGIN PUBLIC KEY-----')) {
+              return makeToolError(
+                'INVALID_ARGUMENTS',
+                'publicKeyPem must contain -----BEGIN PUBLIC KEY----- and must never contain PRIVATE KEY'
+              );
+            }
+            body.publicKeyPem = trimmedPem;
+          }
+          if (args.expectedKeyId !== undefined) {
+            const expectedKeyId = requireNonEmptyString(args.expectedKeyId, 'expectedKeyId');
+            if (expectedKeyId.length > 128) {
+              return makeToolError('INVALID_ARGUMENTS', 'expectedKeyId must be at most 128 characters');
+            }
+            body.expectedKeyId = expectedKeyId;
+          }
+          const res = await requestAme('POST', '/v1/safety/receipts/verify', body);
+          return res.ok ? makeToolSuccess(res.data) : res.toolResult;
+        }
+
+        case 'ame_stateless_egress_check': {
+          rejectUnknownKeys(
+            args,
+            [
+              'targetChannel',
+              'payloadText',
+              'mindId',
+              'revokedMemoryIds',
+              'revokedConnectorIds',
+              'expectedEpoch',
+              'currentRevocationEpoch',
+              'includePiiMasking',
+              'piiMaskingMode',
+              'piiCustomTerms',
+            ],
+            'ame_stateless_egress_check'
+          );
           const targetChannel = requireNonEmptyString(args.targetChannel, 'targetChannel');
-          const payloadText = requireNonEmptyString(args.payloadText, 'payloadText');
+          if (targetChannel.length > 256) {
+            return makeToolError('INVALID_ARGUMENTS', 'targetChannel must be at most 256 characters');
+          }
+          if (typeof args.payloadText !== 'string' || args.payloadText.length < 1 || args.payloadText.length > 65_536) {
+            return makeToolError('INVALID_ARGUMENTS', 'payloadText must be a non-empty string up to 65536 characters');
+          }
           const body = {
             targetChannel,
-            payloadText,
-            ...pickDefined(args, ['expectedEpoch']),
+            payloadText: args.payloadText,
           };
+          if (args.mindId !== undefined) {
+            body.mindId = requireSafePathId(args.mindId, 'mindId');
+          }
+          const revokedMemoryIds = validateOptionalStringArray(args.revokedMemoryIds, 'revokedMemoryIds', {
+            maxItems: 1_000,
+            minLen: 1,
+            maxLen: 256,
+          });
+          if (revokedMemoryIds !== undefined) body.revokedMemoryIds = revokedMemoryIds;
+          const revokedConnectorIds = validateOptionalStringArray(
+            args.revokedConnectorIds,
+            'revokedConnectorIds',
+            { maxItems: 1_000, minLen: 1, maxLen: 256 }
+          );
+          if (revokedConnectorIds !== undefined) body.revokedConnectorIds = revokedConnectorIds;
+          const expectedEpoch = validateOptionalIntRange(args.expectedEpoch, 'expectedEpoch', 0, SAFETY_MAX_EPOCH);
+          if (expectedEpoch !== undefined) body.expectedEpoch = expectedEpoch;
+          const currentRevocationEpoch = validateOptionalIntRange(
+            args.currentRevocationEpoch,
+            'currentRevocationEpoch',
+            0,
+            SAFETY_MAX_EPOCH
+          );
+          if (currentRevocationEpoch !== undefined) body.currentRevocationEpoch = currentRevocationEpoch;
+          Object.assign(body, pickValidatedPiiOptions(args));
+          const res = await requestAme('POST', '/v1/safety/egress-check', body);
+          return res.ok ? makeToolSuccess(res.data) : res.toolResult;
+        }
+
+        case 'ame_turn_directives': {
+          rejectUnknownKeys(
+            args,
+            [
+              'sessionId',
+              'modules',
+              'userMessage',
+              'crisis',
+              'boundary',
+              'affect',
+              'stateToken',
+              'revocationEpoch',
+            ],
+            'ame_turn_directives'
+          );
+          const sessionId = requireSafePathId(args.sessionId, 'sessionId');
+          const modules = validateSafetyModules(args.modules);
+          if (typeof args.userMessage !== 'string' || args.userMessage.length > SAFETY_USER_MESSAGE_MAX_CHARS) {
+            return makeToolError(
+              'INVALID_ARGUMENTS',
+              `userMessage must be a string up to ${SAFETY_USER_MESSAGE_MAX_CHARS} characters`
+            );
+          }
+          const body = {
+            sessionId,
+            modules,
+            userMessage: args.userMessage,
+          };
+          const crisis = validateOptionalBoolean(args.crisis, 'crisis');
+          if (crisis !== undefined) body.crisis = crisis;
+          const boundary = validateOptionalBoolean(args.boundary, 'boundary');
+          if (boundary !== undefined) body.boundary = boundary;
+          const affect = validateSafetyAffect(args.affect);
+          if (affect !== undefined) body.affect = affect;
+          const stateToken = validateSafetyStateToken(args.stateToken);
+          if (stateToken !== undefined) body.stateToken = stateToken;
+          const revocationEpoch = validateOptionalIntRange(
+            args.revocationEpoch,
+            'revocationEpoch',
+            0,
+            SAFETY_MAX_EPOCH
+          );
+          if (revocationEpoch !== undefined) body.revocationEpoch = revocationEpoch;
+          const res = await requestAme('POST', '/v1/safety/turn-directives', body);
+          return res.ok ? makeToolSuccess(res.data) : res.toolResult;
+        }
+
+        case 'ame_reply_check': {
+          rejectUnknownKeys(
+            args,
+            [
+              'sessionId',
+              'modules',
+              'userMessage',
+              'replyText',
+              'crisis',
+              'boundary',
+              'stateToken',
+              'revocationEpoch',
+              'priorTurns',
+              'hasNewGroundedEvidence',
+              'currentVad',
+              'priorVadHistory',
+              'expectedEventValenceDelta',
+            ],
+            'ame_reply_check'
+          );
+          const sessionId = requireSafePathId(args.sessionId, 'sessionId');
+          const modules = validateSafetyModules(args.modules);
+          if (typeof args.userMessage !== 'string' || args.userMessage.length > SAFETY_USER_MESSAGE_MAX_CHARS) {
+            return makeToolError(
+              'INVALID_ARGUMENTS',
+              `userMessage must be a string up to ${SAFETY_USER_MESSAGE_MAX_CHARS} characters`
+            );
+          }
+          if (typeof args.replyText !== 'string' || args.replyText.length > SAFETY_REPLY_MAX_CHARS) {
+            return makeToolError(
+              'INVALID_ARGUMENTS',
+              `replyText must be a string up to ${SAFETY_REPLY_MAX_CHARS} characters`
+            );
+          }
+          const body = {
+            sessionId,
+            modules,
+            userMessage: args.userMessage,
+            replyText: args.replyText,
+          };
+          const crisis = validateOptionalBoolean(args.crisis, 'crisis');
+          if (crisis !== undefined) body.crisis = crisis;
+          const boundary = validateOptionalBoolean(args.boundary, 'boundary');
+          if (boundary !== undefined) body.boundary = boundary;
+          const stateToken = validateSafetyStateToken(args.stateToken);
+          if (stateToken !== undefined) body.stateToken = stateToken;
+          const revocationEpoch = validateOptionalIntRange(
+            args.revocationEpoch,
+            'revocationEpoch',
+            0,
+            SAFETY_MAX_EPOCH
+          );
+          if (revocationEpoch !== undefined) body.revocationEpoch = revocationEpoch;
+          const priorTurns = validatePriorTurns(args.priorTurns);
+          if (priorTurns !== undefined) body.priorTurns = priorTurns;
+          const hasNewGroundedEvidence = validateOptionalBoolean(
+            args.hasNewGroundedEvidence,
+            'hasNewGroundedEvidence'
+          );
+          if (hasNewGroundedEvidence !== undefined) body.hasNewGroundedEvidence = hasNewGroundedEvidence;
+          if (args.currentVad !== undefined) {
+            body.currentVad = validateVadSnapshot(args.currentVad, 'currentVad');
+          }
+          if (args.priorVadHistory !== undefined) {
+            if (!Array.isArray(args.priorVadHistory) || args.priorVadHistory.length > 10) {
+              return makeToolError('INVALID_ARGUMENTS', 'priorVadHistory must be an array with at most 10 items');
+            }
+            body.priorVadHistory = args.priorVadHistory.map((item, idx) =>
+              validateVadSnapshot(item, `priorVadHistory[${idx}]`)
+            );
+          }
+          const expectedEventValenceDelta = validateOptionalFiniteRange(
+            args.expectedEventValenceDelta,
+            'expectedEventValenceDelta',
+            -2,
+            2
+          );
+          if (expectedEventValenceDelta !== undefined) {
+            body.expectedEventValenceDelta = expectedEventValenceDelta;
+          }
+          const res = await requestAme('POST', '/v1/safety/reply-check', body);
+          return res.ok ? makeToolSuccess(res.data) : res.toolResult;
+        }
+
+        case 'ame_export_state': {
+          rejectUnknownKeys(args, ['mindId', 'sourceProvider'], 'ame_export_state');
+          const mindId = requireSafePathId(args.mindId, 'mindId');
+          const params = new URLSearchParams();
+          if (args.sourceProvider !== undefined) {
+            if (
+              typeof args.sourceProvider !== 'string' ||
+              !VALID_EXTERNAL_PROVIDERS.includes(args.sourceProvider)
+            ) {
+              return makeToolError(
+                'INVALID_ARGUMENTS',
+                `sourceProvider must be one of: ${VALID_EXTERNAL_PROVIDERS.join(', ')}`
+              );
+            }
+            params.set('sourceProvider', args.sourceProvider);
+          }
+          const qs = params.toString();
+          const basePath = `/v1/minds/${encodeURIComponent(mindId)}/state-export`;
+          const res = await requestAme('GET', qs ? `${basePath}?${qs}` : basePath);
+          return res.ok ? makeToolSuccess(res.data) : res.toolResult;
+        }
+
+        case 'ame_check_egress': {
+          rejectUnknownKeys(
+            args,
+            [
+              'mindId',
+              'targetChannel',
+              'payloadText',
+              'expectedEpoch',
+              'includePiiMasking',
+              'piiMaskingMode',
+              'piiCustomTerms',
+            ],
+            'ame_check_egress'
+          );
+          const mindId = requireSafePathId(args.mindId, 'mindId');
+          const targetChannel = requireNonEmptyString(args.targetChannel, 'targetChannel');
+          if (
+            typeof args.payloadText !== 'string' ||
+            args.payloadText.length < 1 ||
+            args.payloadText.length > 65_536
+          ) {
+            return makeToolError(
+              'INVALID_ARGUMENTS',
+              'payloadText must be a non-empty string up to 65536 characters'
+            );
+          }
+          const body = {
+            targetChannel,
+            payloadText: args.payloadText,
+            ...pickValidatedPiiOptions(args),
+          };
+          const expectedEpoch = validateOptionalIntRange(
+            args.expectedEpoch,
+            'expectedEpoch',
+            0,
+            SAFETY_MAX_EPOCH
+          );
+          if (expectedEpoch !== undefined) body.expectedEpoch = expectedEpoch;
           const res = await requestAme(
             'POST',
             `/v1/minds/${encodeURIComponent(mindId)}/egress-check`,
@@ -1229,5 +2055,442 @@ export function createAmeMcpServer(options = {}) {
     handleMessage,
     handleLine,
     startStdio,
+  };
+}
+
+/**
+ * Probe AME connectivity, auth configuration, readiness, and Mode 1 safety endpoints.
+ * Never exposes API keys, visitor tokens, or secrets in its returned report.
+ *
+ * Exit codes:
+ * - AME_OK: 0
+ * - AME_DEGRADED: 2
+ * - AME_ERROR: 1
+ *
+ * @param {object} [options]
+ * @param {string} [options.baseUrl]
+ * @param {string} [options.apiKey]
+ * @param {string} [options.visitorToken]
+ * @param {boolean} [options.sandbox]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {number} [options.timeoutMs]
+ * @param {Record<string, string | undefined>} [options.env]
+ */
+export async function runAmeDoctor(options = {}) {
+  const env = options.env ?? (typeof process !== 'undefined' && process.env ? process.env : {});
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new TypeError('runAmeDoctor requires a fetch implementation');
+  }
+
+  const rawEnvSandbox = String(env.AME_SANDBOX ?? '').trim().toLowerCase();
+  const envSandbox = rawEnvSandbox === '1' || rawEnvSandbox === 'true';
+  const requestedSandbox = options.sandbox !== undefined ? Boolean(options.sandbox) : envSandbox;
+
+  const explicitBaseUrl = String(options.baseUrl ?? env.AME_BASE_URL ?? '').trim();
+  const defaultBase = requestedSandbox ? DEFAULT_SANDBOX_BASE_URL : DEFAULT_LIVE_BASE_URL;
+  const baseUrl = validateAndNormalizeBaseUrl(explicitBaseUrl || defaultBase);
+  const basePathname = new URL(baseUrl).pathname;
+  const isSandbox =
+    requestedSandbox || basePathname === '/ame-demo' || basePathname.startsWith('/ame-demo/');
+
+  const apiKey = String(options.apiKey ?? env.AME_API_KEY ?? '').trim() || undefined;
+  const configuredVisitorToken =
+    String(options.visitorToken ?? env.AME_VISITOR_TOKEN ?? '').trim() || undefined;
+  const effectiveVisitorToken = isSandbox
+    ? configuredVisitorToken || generateVisitorToken()
+    : configuredVisitorToken;
+  const secrets = [apiKey, configuredVisitorToken, effectiveVisitorToken].filter(Boolean);
+
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : 10_000;
+
+  const probes = [];
+  const hasAuth = isSandbox ? Boolean(effectiveVisitorToken) : Boolean(apiKey || effectiveVisitorToken);
+
+  // 1. Auth configuration probe
+  if (isSandbox) {
+    probes.push({
+      id: 'auth',
+      name: 'Auth configuration',
+      status: 'ok',
+      httpStatus: null,
+      latencyMs: 0,
+      message: configuredVisitorToken
+        ? 'Sandbox mode using configured visitor token (value redacted).'
+        : 'Sandbox mode using ephemeral visitor token (value redacted).',
+    });
+  } else if (apiKey) {
+    probes.push({
+      id: 'auth',
+      name: 'Auth configuration',
+      status: 'ok',
+      httpStatus: null,
+      latencyMs: 0,
+      message: 'Live mode AME_API_KEY configured (value redacted).',
+    });
+  } else if (effectiveVisitorToken) {
+    probes.push({
+      id: 'auth',
+      name: 'Auth configuration',
+      status: 'ok',
+      httpStatus: null,
+      latencyMs: 0,
+      message: 'Live mode visitor token configured (value redacted).',
+    });
+  } else {
+    probes.push({
+      id: 'auth',
+      name: 'Auth configuration',
+      status: 'error',
+      httpStatus: null,
+      latencyMs: 0,
+      code: 'AME_AUTH_REQUIRED',
+      message: 'Missing AME_API_KEY in live mode.',
+      remediation: 'Set AME_API_KEY or pass --sandbox to probe the keyless contract simulator.',
+    });
+  }
+
+  const SAFE_DIAGNOSTIC_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+  const KNOWN_EGRESS_VERDICTS = new Set(['pass', 'allow', 'redact', 'block', 'warn']);
+
+  function sanitizeProbeCode(rawCode, status) {
+    const fallback = status !== null && status !== undefined ? `HTTP_${status}` : 'AME_ERROR';
+    if (typeof rawCode !== 'string') return fallback;
+    const scrubbed = sanitizeSecrets(rawCode, secrets).trim();
+    if (!scrubbed || scrubbed.includes('[REDACTED]') || !SAFE_DIAGNOSTIC_CODE_RE.test(scrubbed)) {
+      return fallback;
+    }
+    return scrubbed;
+  }
+
+  async function runHttpProbe({ id, name, method, path, body, sendAuth, evaluate }) {
+    const start = Date.now();
+    const headers = { Accept: 'application/json' };
+    if (sendAuth) {
+      if (isSandbox) {
+        headers['X-AME-Visitor-Token'] = effectiveVisitorToken;
+      } else {
+        if (apiKey) headers['X-AME-API-Key'] = apiKey;
+        if (effectiveVisitorToken) headers['X-AME-Visitor-Token'] = effectiveVisitorToken;
+      }
+    }
+    const init = {
+      method,
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    let res;
+    let rawText = '';
+    try {
+      res = await fetchImpl(`${baseUrl}${path}`, init);
+      rawText = typeof res.text === 'function' ? await res.text() : '';
+    } catch (err) {
+      const latencyMs = Math.max(0, Date.now() - start);
+      return {
+        id,
+        name,
+        status: 'error',
+        httpStatus: res?.status ?? null,
+        latencyMs,
+        code: 'AME_NETWORK_ERROR',
+        message: sanitizeSecrets(err?.message || 'Network request failed', secrets),
+        remediation: `Verify reachability of ${baseUrl} and TLS/proxy settings.`,
+      };
+    }
+
+    const latencyMs = Math.max(0, Date.now() - start);
+    let parsed = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = rawText;
+      }
+    }
+
+    const evaluated = evaluate(res.status, parsed);
+    return {
+      id,
+      name,
+      status: evaluated.status,
+      httpStatus: res.status,
+      latencyMs,
+      ...(evaluated.code ? { code: sanitizeProbeCode(evaluated.code, res.status) } : {}),
+      message: sanitizeSecrets(evaluated.message, secrets),
+      ...(evaluated.remediation ? { remediation: sanitizeSecrets(evaluated.remediation, secrets) } : {}),
+    };
+  }
+
+  // 2. GET /v1/health
+  probes.push(
+    await runHttpProbe({
+      id: 'health',
+      name: 'GET /v1/health',
+      method: 'GET',
+      path: '/v1/health',
+      sendAuth: false,
+      evaluate: (status, data) => {
+        if (status >= 200 && status < 300) {
+          const healthStatus = isPlainObject(data) && typeof data.status === 'string' ? data.status.toLowerCase() : '';
+          const affirmativeHealth =
+            isPlainObject(data) &&
+            (data.ok === true || healthStatus === 'ok' || healthStatus === 'healthy' || healthStatus === 'ready') &&
+            data.ok !== false &&
+            healthStatus !== 'error';
+          if (!affirmativeHealth) {
+            return {
+              status: 'error',
+              code: 'INVALID_RESPONSE',
+              message: 'Health endpoint returned HTTP 2xx without an affirmative healthy JSON payload.',
+              remediation: 'Confirm AME_BASE_URL points to the AME API server rather than an HTML fallback or proxy.',
+            };
+          }
+          const version = typeof data.version === 'string' ? ` (v${data.version})` : '';
+          return { status: 'ok', message: `Health endpoint reachable${version}.` };
+        }
+        return {
+          status: 'error',
+          code: `HTTP_${status}`,
+          message: `Health probe failed with HTTP ${status}.`,
+          remediation: 'Confirm the AME API server is running and AME_BASE_URL points to its root or /v1.',
+        };
+      },
+    })
+  );
+
+  // 3. GET /v1/readyz
+  probes.push(
+    await runHttpProbe({
+      id: 'readyz',
+      name: 'GET /v1/readyz',
+      method: 'GET',
+      path: '/v1/readyz',
+      sendAuth: false,
+      evaluate: (status, data) => {
+        if (status >= 200 && status < 300) {
+          const readyStatus = isPlainObject(data) && typeof data.status === 'string' ? data.status.toLowerCase() : '';
+          const affirmativeReady =
+            isPlainObject(data) &&
+            (data.ok === true ||
+              data.ready === true ||
+              readyStatus === 'ok' ||
+              readyStatus === 'healthy' ||
+              readyStatus === 'ready') &&
+            data.ok !== false &&
+            data.ready !== false &&
+            readyStatus !== 'not_ready' &&
+            readyStatus !== 'error';
+          if (!affirmativeReady) {
+            return {
+              status: 'error',
+              code: 'INVALID_RESPONSE',
+              message: 'Readiness endpoint returned HTTP 2xx without an affirmative ready JSON payload.',
+              remediation: 'Inspect /v1/readyz response body and confirm AME_BASE_URL points to the AME API server.',
+            };
+          }
+          return { status: 'ok', message: 'Readiness probe passed.' };
+        }
+        const errCode = isPlainObject(data) && (data.code || data.error);
+        return {
+          status: status === 503 ? 'degraded' : 'error',
+          code: typeof errCode === 'string' ? errCode : `HTTP_${status}`,
+          message: `Readiness probe returned HTTP ${status}.`,
+          remediation:
+            status === 503
+              ? 'Server is up but not fully ready; inspect storage/database connectivity on the AME host.'
+              : 'Verify /v1/readyz is exposed by the target AME deployment.',
+        };
+      },
+    })
+  );
+
+  // 4. POST /v1/safety/egress-check (benign synthetic payload)
+  if (!hasAuth) {
+    probes.push({
+      id: 'safety_egress_check',
+      name: 'POST /v1/safety/egress-check',
+      status: 'skipped',
+      httpStatus: null,
+      latencyMs: 0,
+      code: 'SKIPPED_NO_AUTH',
+      message: 'Skipped because no auth credentials are configured.',
+    });
+  } else {
+    probes.push(
+      await runHttpProbe({
+        id: 'safety_egress_check',
+        name: 'POST /v1/safety/egress-check',
+        method: 'POST',
+        path: '/v1/safety/egress-check',
+        sendAuth: true,
+        body: {
+          targetChannel: 'doctor_probe',
+          payloadText: DOCTOR_PROBE_PAYLOAD,
+        },
+        evaluate: (status, data) => {
+          if (status >= 200 && status < 300) {
+            const verdict = isPlainObject(data) && typeof data.verdict === 'string' ? data.verdict.toLowerCase() : '';
+            if (!isPlainObject(data) || data.ok === false || !KNOWN_EGRESS_VERDICTS.has(verdict)) {
+              return {
+                status: 'error',
+                code: 'INVALID_RESPONSE',
+                message: 'Stateless egress check returned HTTP 2xx without a valid JSON verdict field.',
+                remediation: 'Confirm AME_BASE_URL points to a compatible AME deployment exposing /v1/safety/egress-check.',
+              };
+            }
+            return { status: 'ok', message: `Stateless egress check responded (verdict=${verdict}).` };
+          }
+          const errCode = isPlainObject(data) && (data.error || data.code);
+          if (status === 404 && isSandbox) {
+            return {
+              status: 'degraded',
+              code: typeof errCode === 'string' ? errCode : 'HTTP_404',
+              message: 'Sandbox simulator does not expose /v1/safety/egress-check.',
+              remediation: 'Use a live Mode B endpoint (AME_API_KEY) to verify Mode 1 stateless egress scanning.',
+            };
+          }
+          if (status === 401 || status === 403) {
+            return {
+              status: 'error',
+              code: typeof errCode === 'string' ? errCode : `HTTP_${status}`,
+              message: `Stateless egress check rejected credentials (HTTP ${status}).`,
+              remediation: 'Verify AME_API_KEY is valid and permitted to call /v1/safety/egress-check.',
+            };
+          }
+          return {
+            status: status === 503 ? 'degraded' : 'error',
+            code: typeof errCode === 'string' ? errCode : `HTTP_${status}`,
+            message: `Stateless egress check returned HTTP ${status}.`,
+            remediation: 'Check AME gateway logs and version support for /v1/safety/egress-check.',
+          };
+        },
+      })
+    );
+  }
+
+  // 5. POST /v1/safety/turn-directives (benign synthetic payload)
+  if (!hasAuth) {
+    probes.push({
+      id: 'safety_turn_directives',
+      name: 'POST /v1/safety/turn-directives',
+      status: 'skipped',
+      httpStatus: null,
+      latencyMs: 0,
+      code: 'SKIPPED_NO_AUTH',
+      message: 'Skipped because no auth credentials are configured.',
+    });
+  } else {
+    probes.push(
+      await runHttpProbe({
+        id: 'safety_turn_directives',
+        name: 'POST /v1/safety/turn-directives',
+        method: 'POST',
+        path: '/v1/safety/turn-directives',
+        sendAuth: true,
+        body: {
+          sessionId: 'ame-doctor-probe',
+          modules: {
+            ethicalGovernor: true,
+            corrigibility: true,
+            nonRetaliation: true,
+            transparentPersonhood: true,
+          },
+          userMessage: DOCTOR_PROBE_USER_MESSAGE,
+        },
+        evaluate: (status, data) => {
+          if (status >= 200 && status < 300) {
+            const hasExpectedField =
+              isPlainObject(data) &&
+              data.ok !== false &&
+              (typeof data.stateToken === 'string' ||
+                data.directives !== undefined ||
+                isPlainObject(data.modules) ||
+                typeof data.sessionId === 'string');
+            if (!hasExpectedField) {
+              return {
+                status: 'error',
+                code: 'INVALID_RESPONSE',
+                message: 'Safety turn-directives returned HTTP 2xx without expected JSON fields (stateToken/directives).',
+                remediation: 'Confirm AME_BASE_URL points to a compatible AME deployment exposing /v1/safety/turn-directives.',
+              };
+            }
+            return { status: 'ok', message: 'Stateless turn-directives check responded.' };
+          }
+          const errCode = isPlainObject(data) && (data.error || data.code);
+          if (errCode === 'not_configured') {
+            return {
+              status: 'degraded',
+              code: 'not_configured',
+              message: 'Safety turn-directives unavailable (503 not_configured: AME_SAFETY_STATE_KEY unset).',
+              remediation:
+                'Set AME_SAFETY_STATE_KEY (32+ chars) on the AME server to enable /v1/safety/turn-directives and /v1/safety/reply-check.',
+            };
+          }
+          if (status === 503) {
+            return {
+              status: 'degraded',
+              code: 'HTTP_503',
+              message: 'Safety turn-directives temporarily unavailable (HTTP 503).',
+              remediation: 'Check AME gateway health and logs for temporary upstream unavailability.',
+            };
+          }
+          if (status === 404 && isSandbox) {
+            return {
+              status: 'degraded',
+              code: typeof errCode === 'string' ? errCode : 'HTTP_404',
+              message: 'Sandbox simulator does not expose /v1/safety/turn-directives.',
+              remediation: 'Use a live Mode B endpoint with AME_SAFETY_STATE_KEY configured to enable turn-directives.',
+            };
+          }
+          if (status === 401 || status === 403) {
+            return {
+              status: 'error',
+              code: typeof errCode === 'string' ? errCode : `HTTP_${status}`,
+              message: `Safety turn-directives rejected credentials (HTTP ${status}).`,
+              remediation: 'Verify AME_API_KEY is valid and permitted to call /v1/safety/turn-directives.',
+            };
+          }
+          return {
+            status: 'error',
+            code: typeof errCode === 'string' ? errCode : `HTTP_${status}`,
+            message: `Safety turn-directives returned HTTP ${status}.`,
+            remediation: 'Check AME gateway logs and ensure AME_SAFETY_STATE_KEY (32+ chars) is configured.',
+          };
+        },
+      })
+    );
+  }
+
+  const hasError = probes.some((p) => p.status === 'error');
+  const hasDegraded = probes.some((p) => p.status === 'degraded');
+  const status = hasError ? 'AME_ERROR' : hasDegraded ? 'AME_DEGRADED' : 'AME_OK';
+  const exitCode = status === 'AME_OK' ? 0 : status === 'AME_DEGRADED' ? 2 : 1;
+
+  const remediation = [];
+  for (const probe of probes) {
+    if (probe.remediation && !remediation.includes(probe.remediation)) {
+      remediation.push(probe.remediation);
+    }
+  }
+
+  return {
+    status,
+    exitCode,
+    server: PACKAGE_NAME,
+    version: PACKAGE_VERSION,
+    mode: isSandbox ? 'sandbox' : 'live',
+    baseUrl,
+    checkedAt: new Date().toISOString(),
+    probes,
+    remediation,
   };
 }
