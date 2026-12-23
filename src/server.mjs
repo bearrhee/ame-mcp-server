@@ -2240,11 +2240,17 @@ export async function runAmeDoctor(options = {}) {
       sendAuth: false,
       evaluate: (status, data) => {
         if (status >= 200 && status < 300) {
-          if (!isPlainObject(data) || data.ok === false || data.status === 'error') {
+          const healthStatus = isPlainObject(data) && typeof data.status === 'string' ? data.status.toLowerCase() : '';
+          const affirmativeHealth =
+            isPlainObject(data) &&
+            (data.ok === true || healthStatus === 'ok' || healthStatus === 'healthy' || healthStatus === 'ready') &&
+            data.ok !== false &&
+            healthStatus !== 'error';
+          if (!affirmativeHealth) {
             return {
               status: 'error',
               code: 'INVALID_RESPONSE',
-              message: 'Health endpoint returned HTTP 2xx without a valid healthy JSON payload.',
+              message: 'Health endpoint returned HTTP 2xx without an affirmative healthy JSON payload.',
               remediation: 'Confirm AME_BASE_URL points to the AME API server rather than an HTML fallback or proxy.',
             };
           }
@@ -2271,17 +2277,23 @@ export async function runAmeDoctor(options = {}) {
       sendAuth: false,
       evaluate: (status, data) => {
         if (status >= 200 && status < 300) {
-          if (
-            !isPlainObject(data) ||
-            data.ok === false ||
-            data.ready === false ||
-            data.status === 'not_ready' ||
-            data.status === 'error'
-          ) {
+          const readyStatus = isPlainObject(data) && typeof data.status === 'string' ? data.status.toLowerCase() : '';
+          const affirmativeReady =
+            isPlainObject(data) &&
+            (data.ok === true ||
+              data.ready === true ||
+              readyStatus === 'ok' ||
+              readyStatus === 'healthy' ||
+              readyStatus === 'ready') &&
+            data.ok !== false &&
+            data.ready !== false &&
+            readyStatus !== 'not_ready' &&
+            readyStatus !== 'error';
+          if (!affirmativeReady) {
             return {
               status: 'error',
               code: 'INVALID_RESPONSE',
-              message: 'Readiness endpoint returned HTTP 2xx without a valid ready JSON payload.',
+              message: 'Readiness endpoint returned HTTP 2xx without an affirmative ready JSON payload.',
               remediation: 'Inspect /v1/readyz response body and confirm AME_BASE_URL points to the AME API server.',
             };
           }

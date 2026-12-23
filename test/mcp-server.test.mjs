@@ -1434,6 +1434,28 @@ test('runAmeDoctor returns AME_OK, AME_DEGRADED on 503 not_configured, AME_ERROR
   assert.equal(falseOkReport.probes.find((p) => p.id === 'readyz').status, 'error');
   assert.equal(falseOkReport.probes.find((p) => p.id === 'safety_egress_check').status, 'error');
 
+  // Case 5b: HTTP 200 {} or {"error":"not_ready"} must fail health & readyz as INVALID_RESPONSE
+  for (const emptyOrErrBody of [{}, { error: 'not_ready' }]) {
+    const emptyHealthReport = await runAmeDoctor({
+      baseUrl: 'http://127.0.0.1:18099',
+      apiKey: secretKey,
+      env: {},
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/v1/safety/egress-check')) {
+          return { status: 200, text: async () => JSON.stringify({ verdict: 'pass' }) };
+        }
+        if (String(url).endsWith('/v1/safety/turn-directives')) {
+          return { status: 200, text: async () => JSON.stringify({ stateToken: 'tok', directives: {} }) };
+        }
+        return { status: 200, text: async () => JSON.stringify(emptyOrErrBody) };
+      },
+    });
+    assert.equal(emptyHealthReport.status, 'AME_ERROR');
+    assert.equal(emptyHealthReport.exitCode, 1);
+    assert.equal(emptyHealthReport.probes.find((p) => p.id === 'health').code, 'INVALID_RESPONSE');
+    assert.equal(emptyHealthReport.probes.find((p) => p.id === 'readyz').code, 'INVALID_RESPONSE');
+  }
+
   // Case 6: Upstream error `code` echoing API key must never leak to JSON report
   const leakedCodeReport = await runAmeDoctor({
     baseUrl: 'http://127.0.0.1:18099',
