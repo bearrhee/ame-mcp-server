@@ -1,6 +1,6 @@
 {
   "name": "ame-mcp-server",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "mcpName": "io.github.bearrhee/ame-mcp-server",
   "type": "module",
   "license": "MIT",
